@@ -780,6 +780,7 @@ static XLogRecPtr WALInsertSlotWait(int slotno, XLogRecPtr upto);
 static void WALInsertExclusiveAcquire(void);
 static void WALInsertExclusiveRelease(void);
 static void WALInsertExclusiveWait(void);
+static inline XLogRecPtr InsertingAtFor(XLogRecPtr ptr);
 
 /*
  * Insert an XLOG record represented by an already-constructed chain of data
