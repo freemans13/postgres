@@ -855,6 +855,7 @@ static void WALInsertSlotClaim(void);
 static void WALInsertSlotRelease(void);
 static void WALInsertSlotUpdateInsertingAt(XLogRecPtr insertingAt);
 static XLogRecPtr WALInsertSlotWait(int slotno, XLogRecPtr upto);
+static inline void WALInsertSlotWakeup(WALInsertSlot *slot);
 static void WALInsertExclusiveAcquire(void);
 static void WALInsertExclusiveRelease(void);
 static void WALInsertExclusiveWait(void);
