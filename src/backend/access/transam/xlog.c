@@ -781,6 +781,7 @@ static void WALInsertExclusiveAcquire(void);
 static void WALInsertExclusiveRelease(void);
 static void WALInsertExclusiveWait(void);
 static inline XLogRecPtr InsertingAtFor(XLogRecPtr ptr);
+static void WALInsertSleep(ConditionVariable *cv, uint32 wait_event_info);
 
 /*
  * Insert an XLOG record represented by an already-constructed chain of data
@@ -1633,6 +1634,40 @@ WALInsertSlotUpdateInsertingAt(XLogRecPtr insertingAt)
 }
 
 /*
+ * Sleep on 'cv' for up to 10ms, after ConditionVariablePrepareToSleep(cv).
+ *
+ * This is ConditionVariableTimedSleep() without WL_EXIT_ON_PM_DEATH: our
+ * callers are usually in a critical section, often in the middle of copying
+ * a record while holding other locks, and must not exit there if the
+ * postmaster dies.  Like a backend sleeping on an LWLock, we keep waiting
+ * and leave at the next safe point.  Once the postmaster is gone, WaitLatch
+ * would return at once every time, so we fall back to plain sleeps.
+ */
+static void
+WALInsertSleep(ConditionVariable *cv, uint32 wait_event_info)
+{
+	static bool postmasterGone = false;
+
+	if (postmasterGone)
+		pg_usleep(10000L);
+	else
+	{
+		int			rc;
+
+		rc = WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_POSTMASTER_DEATH,
+					   10, wait_event_info);
+		if (rc & WL_POSTMASTER_DEATH)
+			postmasterGone = true;
+		if (rc & WL_LATCH_SET)
+			ResetLatch(MyLatch);
+	}
+
+	/* a broadcast removes us from the wait list: get back on it */
+	(void) ConditionVariableCancelSleep();
+	ConditionVariablePrepareToSleep(cv);
+}
+
+/*
  * Wait until slot 'slotno' is free or its owner has inserted at least up to
  * 'upto'.  Returns the last insertingAt value seen: 0 if free, otherwise a
  * value >= upto.
@@ -1678,8 +1713,7 @@ WALInsertSlotWait(int slotno, XLogRecPtr upto)
 		v = pg_atomic_read_u64(&slot->insertingAt);
 		if (v == 0 || v >= upto)
 			break;
-		(void) ConditionVariableTimedSleep(&XLogCtl->Insert.slotCV, 10,
-										   WAIT_EVENT_WAL_INSERT_FINISH);
+		WALInsertSleep(&XLogCtl->Insert.slotCV, WAIT_EVENT_WAL_INSERT_FINISH);
 	}
 	ConditionVariableCancelSleep();
 
@@ -1711,8 +1745,7 @@ WALInsertExclusiveWait(void)
 
 	ConditionVariablePrepareToSleep(&Insert->exclusiveCV);
 	while (pg_atomic_read_u32(&Insert->exclusive) != 0)
-		(void) ConditionVariableTimedSleep(&Insert->exclusiveCV, 10,
-										   WAIT_EVENT_WAL_INSERT_EXCLUSIVE);
+		WALInsertSleep(&Insert->exclusiveCV, WAIT_EVENT_WAL_INSERT_EXCLUSIVE);
 	ConditionVariableCancelSleep();
 }
 
