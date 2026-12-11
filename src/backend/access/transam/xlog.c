@@ -45,6 +45,9 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 
 #include "access/clog.h"
 #include "access/commit_ts.h"
@@ -2959,6 +2962,76 @@ XLogSyncFileClose(void)
 	ReleaseExternalFD();
 }
 
+#ifdef USE_ASSERT_CHECKING
+/*
+ * Assert-build audit for pipelined flushing: before the flush position moves
+ * to 'target', ask the kernel whether any WAL page below it is still dirty or
+ * being written back.  This checks the page cache itself, not which syncs
+ * XLogSyncWritten() believes it issued, so it catches a segment that was
+ * skipped.  It starts one segment before the old flush position, to catch an
+ * off-by-one there too.  The page holding 'target' is left out, because a
+ * writer may legitimately be rewriting that partial page right now; pages
+ * wholly below it are never written again.  Needs cachestat(2), Linux 6.5.
+ */
+static void
+XLogAuditSynced(XLogRecPtr oldFlush, XLogRecPtr target, TimeLineID tli)
+{
+#if defined(__linux__) && defined(__NR_cachestat)
+	struct
+	{
+		uint64		off;
+		uint64		len;
+	}			range;
+	struct
+	{
+		uint64		nr_cache;
+		uint64		nr_dirty;
+		uint64		nr_writeback;
+		uint64		nr_evicted;
+		uint64		nr_recently_evicted;
+	}			cs;
+	XLogRecPtr	stable = target - (target % XLOG_BLCKSZ);
+	XLogSegNo	segno;
+	XLogSegNo	lastseg;
+
+	if (!enableFsync || stable <= oldFlush)
+		return;
+
+	XLByteToSeg(oldFlush, segno, wal_segment_size);
+	if (segno > 0)
+		segno--;
+	XLByteToPrevSeg(stable, lastseg, wal_segment_size);
+
+	for (; segno <= lastseg; segno++)
+	{
+		char		path[MAXPGPATH];
+		XLogRecPtr	segstart;
+		XLogRecPtr	segend;
+		int			fd;
+
+		XLogFilePath(path, tli, segno, wal_segment_size);
+		fd = open(path, O_RDONLY | PG_BINARY, 0);
+		if (fd < 0)
+			continue;			/* already recycled: synced long ago */
+
+		XLogSegNoOffsetToRecPtr(segno, 0, wal_segment_size, segstart);
+		segend = segstart + wal_segment_size;
+		range.off = 0;
+		range.len = Min(segend, stable) - segstart;
+		if (syscall(__NR_cachestat, fd, &range, &cs, 0) == 0)
+		{
+			if (cs.nr_dirty != 0 || cs.nr_writeback != 0)
+				elog(PANIC, "WAL segment %s has %llu dirty and %llu writeback pages below flush target %X/%08X",
+					 path, (unsigned long long) cs.nr_dirty,
+					 (unsigned long long) cs.nr_writeback,
+					 LSN_FORMAT_ARGS(target));
+		}
+		close(fd);
+	}
+#endif
+}
+#endif
+
 /*
  * Make durable all the WAL written to the kernel so far, for pipelined
  * flushing.  The caller holds WALFlushLock and is in a critical section.
@@ -3025,6 +3098,10 @@ XLogSyncWritten(TimeLineID tli)
 			 XLogSegmentOffset(target, wal_segment_size) == 0))
 			XLogArchiveNotifySeg(segno, tli);
 	}
+
+#ifdef USE_ASSERT_CHECKING
+	XLogAuditSynced(oldFlush, target, tli);
+#endif
 
 	SpinLockAcquire(&XLogCtl->info_lck);
 	if (XLogCtl->LogwrtRqst.Flush < target)
