@@ -2777,7 +2777,18 @@ XLogWrite(XLogwrtRqst WriteRqst, TimeLineID tli, bool flexible)
 				wal_sync_method != WAL_SYNC_METHOD_OPEN &&
 				wal_sync_method != WAL_SYNC_METHOD_OPEN_DSYNC &&
 				(io_direct_flags & IO_DIRECT_WAL) == 0)
-				pg_flush_data(openLogFile, chunkoffset, nbytes);
+			{
+				/*
+				 * Leave out a partly filled last page.  The next write
+				 * rewrites it, and a sync of a page whose writeback is in
+				 * flight must wait for that I/O and then write the page
+				 * again, which would make every commit's sync slower.
+				 */
+				Size		ewblen = nbytes - (ispartialpage ? XLOG_BLCKSZ : 0);
+
+				if (ewblen > 0)
+					pg_flush_data(openLogFile, chunkoffset, ewblen);
+			}
 
 			npages = 0;
 
