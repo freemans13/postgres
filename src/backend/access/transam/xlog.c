@@ -2334,6 +2334,7 @@ AdvanceXLInsertBuffer(XLogRecPtr upto, TimeLineID tli, bool opportunistic)
 	XLogRecPtr	NewPageEndPtr = InvalidXLogRecPtr;
 	XLogRecPtr	NewPageBeginPtr;
 	XLogPageHeader NewPage;
+	XLogRecPtr	finishedUpto;
 	int			npages pg_attribute_unused() = 0;
 
 	LWLockAcquire(WALBufMappingLock, LW_EXCLUSIVE);
@@ -2382,7 +2383,7 @@ AdvanceXLInsertBuffer(XLogRecPtr upto, TimeLineID tli, bool opportunistic)
 				 */
 				LWLockRelease(WALBufMappingLock);
 
-				WaitXLogInsertionsToFinish(OldPageRqstPtr);
+				finishedUpto = WaitXLogInsertionsToFinish(OldPageRqstPtr);
 
 				LWLockAcquire(WALWriteLock, LW_EXCLUSIVE);
 
@@ -2396,7 +2397,18 @@ AdvanceXLInsertBuffer(XLogRecPtr upto, TimeLineID tli, bool opportunistic)
 				{
 					/* Have to write it ourselves */
 					TRACE_POSTGRESQL_WAL_BUFFER_WRITE_DIRTY_START();
-					WriteRqst.Write = OldPageRqstPtr;
+
+					/*
+					 * Write every whole page whose insertions have finished,
+					 * not just the one we need.  When the WAL buffers are
+					 * full, each backend that needs a new page comes here;
+					 * if each wrote one page, they would queue on
+					 * WALWriteLock one page at a time.  Pages up to
+					 * finishedUpto are initialized, because records end in
+					 * them.
+					 */
+					WriteRqst.Write = Max(OldPageRqstPtr,
+										  finishedUpto - finishedUpto % XLOG_BLCKSZ);
 					WriteRqst.Flush = InvalidXLogRecPtr;
 					XLogWrite(WriteRqst, tli, false);
 					LWLockRelease(WALWriteLock);
