@@ -38,7 +38,9 @@ A backend first tries to reserve alone, with one CAS. It joins groups only after
 
 ## Results
 
-All figures come from one shared 128-thread AMD EPYC 9554 test box. Its WAL disk is a two-drive NVMe mirror, shared with other workloads. Each run was a 10-second window, run 5 to 8 times interleaved between builds; the figures are medians. The disk figures come only from seconds when other workloads wrote less than 100 MB/s, so treat them as estimates. The RAM-disk figures measure the insert path alone, because no disk is involved.
+All figures come from one shared 128-thread AMD EPYC 9554 test box. Its WAL disk is a two-drive NVMe mirror, shared with other workloads. Stock and fork runs were interleaved.
+- Each disk run gives the median of its per-second samples from seconds when other workloads wrote less than 100 MB/s. A range spans 3 or 4 separate runs; a single number is one run. Treat them as estimates.
+- Each RAM-disk figure is the median of 5 interleaved rounds of 10-second windows. These figures measure the insert path alone, because no disk is involved.
 
 **Real disk**, with synchronous commit, data checksums and full-page writes on. fio measured the mirror's ceiling at 360 to 418 MB/s, depending on how much is written between syncs.
 
