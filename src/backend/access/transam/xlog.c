@@ -3369,8 +3369,12 @@ XLogSyncFileClose(void)
  * to 'target', ask the kernel whether any WAL page below it is still dirty or
  * being written back.  This checks the page cache itself, not which syncs
  * XLogSyncWritten() believes it issued, so it catches a segment that was
- * skipped.  It starts one segment before the old flush position, to catch an
- * off-by-one there too.  The page holding 'target' is left out, because a
+ * skipped.  It covers exactly the segments this flush syncs; the segments
+ * before them were checked by the flush that synced them.  (Looking further
+ * back is wrong: with fsync off, flushes legitimately leave WAL unsynced, and
+ * a process whose own fsync setting reads on, such as a parallel worker still
+ * restoring its leader's settings, would find that WAL dirty.)  The page
+ * holding 'target' is left out, because a
  * writer may legitimately be rewriting that partial page right now; pages
  * wholly below it are never written again.  Needs cachestat(2), Linux 6.5.
  */
@@ -3399,8 +3403,6 @@ XLogAuditSynced(XLogRecPtr oldFlush, XLogRecPtr target, TimeLineID tli)
 		return;
 
 	XLByteToSeg(oldFlush, segno, wal_segment_size);
-	if (segno > 0)
-		segno--;
 	XLByteToPrevSeg(stable, lastseg, wal_segment_size);
 
 	for (; segno <= lastseg; segno++)
