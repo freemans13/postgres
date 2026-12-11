@@ -127,6 +127,7 @@ char	   *XLogArchiveCommand = NULL;
 bool		EnableHotStandby = false;
 bool		fullPageWrites = true;
 bool		wal_log_hints = false;
+bool		wal_early_writeback = true;
 int			wal_compression = WAL_COMPRESSION_NONE;
 char	   *wal_consistency_checking_string = NULL;
 bool	   *wal_consistency_checking = NULL;
@@ -2582,6 +2583,7 @@ XLogWrite(XLogwrtRqst WriteRqst, TimeLineID tli, bool flexible)
 	int			npages;
 	int			startidx;
 	uint32		startoffset;
+	uint32		chunkoffset;
 
 	/* We should always be inside a critical section here */
 	Assert(CritSectionCount > 0);
@@ -2694,6 +2696,7 @@ XLogWrite(XLogwrtRqst WriteRqst, TimeLineID tli, bool flexible)
 			from = XLogCtl->pages + startidx * (Size) XLOG_BLCKSZ;
 			nbytes = npages * (Size) XLOG_BLCKSZ;
 			nleft = nbytes;
+			chunkoffset = startoffset;
 			do
 			{
 				errno = 0;
@@ -2731,6 +2734,19 @@ XLogWrite(XLogwrtRqst WriteRqst, TimeLineID tli, bool flexible)
 				from += written;
 				startoffset += written;
 			} while (nleft > 0);
+
+			/*
+			 * Ask the kernel to start writing these pages to disk now, without
+			 * waiting.  The fdatasync that makes them durable still happens
+			 * exactly where it did; it just finds less dirty data left, and
+			 * the device is kept busy between syncs instead of receiving a
+			 * whole segment's worth at once.
+			 */
+			if (wal_early_writeback &&
+				wal_sync_method != WAL_SYNC_METHOD_OPEN &&
+				wal_sync_method != WAL_SYNC_METHOD_OPEN_DSYNC &&
+				(io_direct_flags & IO_DIRECT_WAL) == 0)
+				pg_flush_data(openLogFile, chunkoffset, nbytes);
 
 			npages = 0;
 
