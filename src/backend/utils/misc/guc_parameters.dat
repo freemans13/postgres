@@ -3500,7 +3500,7 @@
 { name => 'wal_early_writeback', type => 'bool', context => 'PGC_SIGHUP', group => 'WAL_SETTINGS',
   short_desc => 'Starts writeback of WAL to disk as soon as it is written, ahead of the fsync that makes it durable.',
   variable => 'wal_early_writeback',
-  boot_val => 'true',
+  boot_val => 'false',
 },
 
 { name => 'wal_group_direct_first', type => 'bool', context => 'PGC_SIGHUP', group => 'DEVELOPER_OPTIONS',
