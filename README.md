@@ -25,7 +25,7 @@ The fork changes each step, in four stages.
 
 **Flush side: a pipelined flush.** Writing WAL to the kernel and syncing it to disk now happen under separate locks. Backends keep writing new WAL while one backend waits on fsync. A commit still returns only after an fsync that covers its own record.
 
-**Stage 3: reserve in groups.** With many backends, the single CAS on the log's end becomes the wall. It tops out near 12 to 13 million a second on the test machine, because the cache line holding it has to move between cores for every swap. So backends that arrive at the same moment form a group, and one of them reserves for all of them.
+**Stage 3: reserve in groups.** With many backends, the single CAS on the log's end becomes the wall. It tops out near 12 million a second on the test machine, because the cache line holding it has to move between cores for every swap. So backends that arrive at the same moment form a group, and one of them reserves for all of them.
 
 For example, take backends A, B and C, each with a record of 120, 200 and 64 bytes. The log currently ends at byte 10,000. A arrives first and becomes the group's leader. B and C join A's group. A reserves 384 bytes with one CAS, moving the end from 10,000 to 10,384. It then hands out the positions:
 - A writes at 10,000.
@@ -44,12 +44,11 @@ All figures come from one shared 128-thread AMD EPYC 9554 test box. Its WAL disk
 
 | Workload | Stock Postgres 19 | Fork |
 |---|---|---|
-| Bulk inserts, 256 clients, 64 rows a commit: WAL written | 134 MB/s | 366-411 MB/s |
-| the same, whole-disk writes including other workloads | 170 MB/s | 376-414 MB/s |
-| Small commits, 256 clients, about 16 records a commit: WAL written | 158-175 MB/s | 314-357 MB/s |
-| Small commits, 64 clients | 142 MB/s | about 245 MB/s |
+| Bulk inserts, 256 clients, 64 rows a commit | 134 MB/s | 366-411 MB/s |
+| Small commits, 256 clients, about 16 records a commit | 158-175 MB/s | 314-357 MB/s |
+| Small commits, 64 clients | 133 MB/s | 245-278 MB/s |
 
-With 64 clients, too few commits arrive during each fsync to fill the disk.
+On bulk inserts, the fork's WAL plus the other workloads' writes reached 376 to 414 MB/s, which is the disk's ceiling. With 64 clients, too few commits arrive during each fsync to fill the disk.
 
 **RAM disk**: WAL records a second, small records written with `pg_logical_emit_message`.
 
