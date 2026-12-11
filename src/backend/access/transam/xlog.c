@@ -1481,6 +1481,7 @@ ReserveXLogInsertLocationGrouped(int size, XLogRecPtr *StartPos,
 				break;
 		}
 		/* that group is being reserved: try the next join slot */
+		INJECTION_POINT_CACHED("wal-group-join-closed", NULL);
 		j = (j + 1) % nslots;
 		if (++rounds % nslots == 0)
 			pg_spin_delay();
@@ -1504,6 +1505,8 @@ ReserveXLogInsertLocationGrouped(int size, XLogRecPtr *StartPos,
 		/* publish our entry; the leader waits for it */
 		pg_atomic_write_u64(&js->entries[member],
 							(offset << 16) | (uint64) (MySlotNo + 1));
+
+		INJECTION_POINT_CACHED("wal-group-member-after-entry", NULL);
 
 		/* wait for the leader to hand us our position */
 		for (spins = 0; spins < WAL_INSERT_SPINS * 4; spins++)

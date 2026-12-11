@@ -140,6 +140,7 @@ my ($member, $member_pid) = new_session();
 my ($third, $third_pid) = new_session();
 pause_at($leader, 'wal-group-leader-before-close');
 pause_at($member, 'wal-group-member-before-entry');
+pause_at($third, 'wal-group-member-after-entry');
 
 # The leader joins an empty group and stops before closing it.
 emit($leader, 'leader');
@@ -149,8 +150,11 @@ wait_for_point($leader_pid, 'wal-group-leader-before-close');
 emit($member, 'member');
 wait_for_point($member_pid, 'wal-group-member-before-entry');
 
-# A third backend joins as member 2 and publishes its entry at once.
+# A third backend joins as member 2 and publishes its entry at once.  It
+# stops just after publishing, so we know entry 2 is there before the
+# leader closes the group.
 emit($third, 'third');
+wait_for_point($third_pid, 'wal-group-member-after-entry');
 
 # Let the leader close the group.  It has entry 2 but not entry 1, so it
 # must keep waiting, and so must everyone in the group.
@@ -160,8 +164,10 @@ ok(still_active($leader_pid),
 	'leader waits for the entry of a member that has joined but not published');
 ok(still_active($third_pid), 'the rest of the group waits with it');
 
-# Now let the member publish.  The whole group completes.
+# Now let the member publish, and let the third backend go on.  The whole
+# group completes.
 wakeup('wal-group-member-before-entry');
+wakeup('wal-group-member-after-entry');
 wait_idle($leader_pid, 'the leader');
 wait_idle($member_pid, 'the late member');
 wait_idle($third_pid, 'the third member');
@@ -174,16 +180,19 @@ pass('a group with a late entry completes');
 my ($closer, $closer_pid) = new_session();
 my ($late, $late_pid) = new_session();
 pause_at($closer, 'wal-group-leader-after-close');
+pause_at($late, 'wal-group-join-closed');
 emit($closer, 'closer');
 wait_for_point($closer_pid, 'wal-group-leader-after-close');
 
+# The late inserter finds the only join slot closed, and stops there.
 emit($late, 'late');
-usleep(500_000);
-ok(still_active($late_pid),
-	'an inserter does not join a group whose slot is closed');
+wait_for_point($late_pid, 'wal-group-join-closed');
+pass('an inserter does not join a group whose slot is closed');
 
+# Once the leader has reopened the slot, the late inserter joins a new group.
 wakeup('wal-group-leader-after-close');
 wait_idle($closer_pid, 'the leader of the closed group');
+wakeup('wal-group-join-closed');
 wait_idle($late_pid, 'the inserter that found the slot closed');
 pass('inserters join a new group once the slot reopens');
 
