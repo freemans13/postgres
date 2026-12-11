@@ -166,7 +166,7 @@ int			wal_segment_size = DEFAULT_XLOG_SEG_SIZE;
 #define WAL_INSERT_SPINS		200
 
 /* most pauses a backend waits after a failed WAL space reservation */
-#define WAL_RESERVE_MAX_BACKOFF	256
+#define WAL_RESERVE_MAX_BACKOFF	32
 
 /*
  * Max distance from last checkpoint, before triggering a new xlog-based
@@ -1278,6 +1278,14 @@ ReserveXLogInsertLocation(int size, XLogRecPtr *StartPos, XLogRecPtr *EndPos,
 				pg_spin_delay();
 			if (backoff < WAL_RESERVE_MAX_BACKOFF)
 				backoff <<= 1;
+
+			/*
+			 * The value the failed exchange returned is stale by now, so a
+			 * retry with it would almost surely fail again.  Load it afresh;
+			 * with native 128-bit atomics that is two plain reads.
+			 */
+			pg_atomic_pair128_cancel_compare_exchange(&Insert->CurrPrevPos);
+			pg_atomic_pair128_prepare_compare_exchange(&Insert->CurrPrevPos, &pos);
 		}
 	}
 
