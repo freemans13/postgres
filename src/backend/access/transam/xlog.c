@@ -380,9 +380,14 @@ typedef struct
 	pg_atomic_uint64 insertingAt;
 	/* LSN of the last important record inserted through this slot */
 	pg_atomic_uint64 lastImportantAt;
-	/* set by a waiter that sleeps on slotCV until this slot moves */
+	/* set by a waiter that sleeps on cv until this slot moves */
 	pg_atomic_uint32 wakeup;
+	/* waiters for this slot only, so a release wakes only its own waiters */
+	ConditionVariable cv;
 } WALInsertSlot;
+
+StaticAssertDecl(sizeof(WALInsertSlot) <= PG_CACHE_LINE_SIZE,
+				 "WALInsertSlot must fit in one cache line");
 
 typedef union WALInsertSlotPadded
 {
@@ -460,8 +465,6 @@ typedef struct XLogCtlInsert
 	/* keep the condition variables off the read-mostly cache line */
 	char		pad2[PG_CACHE_LINE_SIZE];
 
-	/* sleepers waiting for an insertion slot to advance or free up */
-	ConditionVariable slotCV;
 	/* sleepers waiting for the exclusive flag to clear */
 	ConditionVariable exclusiveCV;
 } XLogCtlInsert;
@@ -1575,7 +1578,7 @@ WALInsertSlotWakeup(WALInsertSlot *slot)
 	if (unlikely(pg_atomic_read_u32(&slot->wakeup) != 0))
 	{
 		pg_atomic_write_u32(&slot->wakeup, 0);
-		ConditionVariableBroadcast(&XLogCtl->Insert.slotCV);
+		ConditionVariableBroadcast(&slot->cv);
 	}
 }
 
@@ -1704,7 +1707,7 @@ WALInsertSlotWait(int slotno, XLogRecPtr upto)
 		}
 	}
 
-	ConditionVariablePrepareToSleep(&XLogCtl->Insert.slotCV);
+	ConditionVariablePrepareToSleep(&slot->cv);
 	for (;;)
 	{
 		/* ask to be woken, then check again: see WALInsertSlotWakeup */
@@ -1713,7 +1716,7 @@ WALInsertSlotWait(int slotno, XLogRecPtr upto)
 		v = pg_atomic_read_u64(&slot->insertingAt);
 		if (v == 0 || v >= upto)
 			break;
-		WALInsertSleep(&XLogCtl->Insert.slotCV, WAIT_EVENT_WAL_INSERT_FINISH);
+		WALInsertSleep(&slot->cv, WAIT_EVENT_WAL_INSERT_FINISH);
 	}
 	ConditionVariableCancelSleep();
 
@@ -5338,9 +5341,9 @@ XLOGShmemInit(void *arg)
 		pg_atomic_init_u64(&WALInsertSlots[i].s.insertingAt, InvalidXLogRecPtr);
 		pg_atomic_init_u64(&WALInsertSlots[i].s.lastImportantAt, InvalidXLogRecPtr);
 		pg_atomic_init_u32(&WALInsertSlots[i].s.wakeup, 0);
+		ConditionVariableInit(&WALInsertSlots[i].s.cv);
 	}
 	pg_atomic_init_u32(&XLogCtl->Insert.exclusive, 0);
-	ConditionVariableInit(&XLogCtl->Insert.slotCV);
 	ConditionVariableInit(&XLogCtl->Insert.exclusiveCV);
 
 	/*
