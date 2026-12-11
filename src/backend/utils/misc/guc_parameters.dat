@@ -3503,6 +3503,12 @@
   boot_val => 'true',
 },
 
+{ name => 'wal_grouped_reservation', type => 'bool', context => 'PGC_SIGHUP', group => 'WAL_SETTINGS',
+  short_desc => 'Reserves space for small WAL records in groups, so that concurrent inserters share one update of the insert position.',
+  variable => 'wal_grouped_reservation',
+  boot_val => 'true',
+},
+
 { name => 'wal_init_zero', type => 'bool', context => 'PGC_SUSET', group => 'WAL_SETTINGS',
   short_desc => 'Writes zeroes to new WAL files before first use.',
   variable => 'wal_init_zero',

@@ -131,6 +131,7 @@ bool		EnableHotStandby = false;
 bool		fullPageWrites = true;
 bool		wal_log_hints = false;
 bool		wal_early_writeback = true;
+bool		wal_grouped_reservation = true;
 bool		wal_pipelined_flush = true;
 int			wal_compression = WAL_COMPRESSION_NONE;
 char	   *wal_consistency_checking_string = NULL;
@@ -392,6 +393,15 @@ typedef struct
 	pg_atomic_uint32 wakeup;
 	/* waiters for this slot only, so a release wakes only its own waiters */
 	ConditionVariable cv;
+
+	/*
+	 * Grouped reservation (see ReserveXLogInsertLocationGrouped): the group
+	 * leader writes this member's start and prev-link as usable byte
+	 * positions, then sets groupReady.
+	 */
+	uint64		groupStart;
+	uint64		groupPrev;
+	pg_atomic_uint32 groupReady;
 } WALInsertSlot;
 
 StaticAssertDecl(sizeof(WALInsertSlot) <= PG_CACHE_LINE_SIZE,
@@ -402,6 +412,35 @@ typedef union WALInsertSlotPadded
 	WALInsertSlot s;
 	char		pad[PG_CACHE_LINE_SIZE];
 } WALInsertSlotPadded;
+
+/*
+ * Join slots for grouped reservation (see ReserveXLogInsertLocationGrouped).
+ *
+ * state packs, from the top: a CLOSED bit, 7 guard bits that are always 0,
+ * the member count (16 bits) and the group's byte total (40 bits).  Each
+ * member also publishes an entry: its offset in the group and its insertion
+ * slot, as (offset << 16) | (slot + 1), with 0 meaning "not yet written".
+ */
+#define WAL_JOIN_SLOTS			8
+#define WAL_GROUP_MAX_RECORD	8192
+#define WAL_JOIN_CLOSED			(UINT64CONST(1) << 63)
+#define WAL_JOIN_GUARD			(UINT64CONST(0x7F) << 56)
+#define WAL_JOIN_COUNT_SHIFT	40
+#define WAL_JOIN_COUNT_ONE		(UINT64CONST(1) << WAL_JOIN_COUNT_SHIFT)
+#define WAL_JOIN_BYTES_MASK		(WAL_JOIN_COUNT_ONE - 1)
+#define WAL_JOIN_COUNT(state)	((int) (((state) >> WAL_JOIN_COUNT_SHIFT) & 0xFFFF))
+
+/* how long a leader lets others join, when its join slot was busy last time */
+#define WAL_GROUP_GATHER_SPINS	16
+
+typedef struct WALJoinSlot
+{
+	pg_atomic_uint64 state;
+	/* members in this join slot's last group; read and written by leaders */
+	int			lastGroupSize;
+	char		pad[PG_CACHE_LINE_SIZE - sizeof(pg_atomic_uint64) - sizeof(int)];
+	pg_atomic_uint64 entries[NUM_WAL_INSERT_SLOTS];
+} WALJoinSlot;
 
 /*
  * Session status of running backup, used for sanity checks in SQL-callable
@@ -469,6 +508,9 @@ typedef struct XLogCtlInsert
 
 	/* WAL insertion slots, NUM_WAL_INSERT_SLOTS of them */
 	WALInsertSlotPadded *WALInsertSlots;
+
+	/* join slots for grouped reservation, WAL_JOIN_SLOTS of them */
+	WALJoinSlot *WALJoinSlots;
 
 	/* keep the condition variables off the read-mostly cache line */
 	char		pad2[PG_CACHE_LINE_SIZE];
@@ -609,6 +651,7 @@ static XLogCtlData *XLogCtl = NULL;
 
 /* a private copy of XLogCtl->Insert.WALInsertSlots, for convenience */
 static WALInsertSlotPadded *WALInsertSlots = NULL;
+static WALJoinSlot *WALJoinSlots = NULL;
 
 /*
  * We maintain an image of pg_control in shared memory.
@@ -795,6 +838,9 @@ static void CopyXLogRecordToWAL(int write_len, bool isLogSwitch,
 								XLogRecData *rdata,
 								XLogRecPtr StartPos, XLogRecPtr EndPos,
 								TimeLineID tli);
+static void ReserveXLogInsertLocationGrouped(int size, XLogRecPtr *StartPos,
+											  XLogRecPtr *EndPos,
+											  XLogRecPtr *PrevPtr);
 static void ReserveXLogInsertLocation(int size, XLogRecPtr *StartPos,
 									  XLogRecPtr *EndPos, XLogRecPtr *PrevPtr);
 static bool ReserveXLogSwitch(XLogRecPtr *StartPos, XLogRecPtr *EndPos,
@@ -965,10 +1011,16 @@ XLogInsertRecord(XLogRecData *rdata,
 
 		/*
 		 * Reserve space for the record in the WAL. This also sets the xl_prev
-		 * pointer.
+		 * pointer.  Small records reserve in groups, so that the reservation
+		 * position moves once per group rather than once per record.
 		 */
-		ReserveXLogInsertLocation(rechdr->xl_tot_len, &StartPos, &EndPos,
-								  &rechdr->xl_prev);
+		if (wal_grouped_reservation &&
+			MAXALIGN(rechdr->xl_tot_len) <= WAL_GROUP_MAX_RECORD)
+			ReserveXLogInsertLocationGrouped(rechdr->xl_tot_len, &StartPos,
+											 &EndPos, &rechdr->xl_prev);
+		else
+			ReserveXLogInsertLocation(rechdr->xl_tot_len, &StartPos, &EndPos,
+									  &rechdr->xl_prev);
 
 		/*
 		 * Advertise where we start, so that nobody flushing WAL up to our
@@ -1299,6 +1351,235 @@ ReserveXLogInsertLocation(int size, XLogRecPtr *StartPos, XLogRecPtr *EndPos,
 	 */
 	Assert(XLogRecPtrToBytePos(*StartPos) == startbytepos);
 	Assert(XLogRecPtrToBytePos(*EndPos) == endbytepos);
+	Assert(XLogRecPtrToBytePos(*PrevPtr) == prevbytepos);
+}
+
+/*
+ * Like ReserveXLogInsertLocation(), but reserves together with other backends
+ * reserving at the same time, so that Insert->CurrPrevPos moves once for the
+ * whole group instead of once per record.
+ *
+ * Example: A (120 bytes), B (200) and C (64) join join slot 5 in that order.
+ * Each joins with one fetch-and-add on the slot's state, which hands it its
+ * member number and its offset in the group: A gets member 0, offset 0; B
+ * member 1, offset 120; C member 2, offset 320.  Member 0 leads.  A closes
+ * the group, which hands it the count and total, 3 and 384 bytes.  A then
+ * reads each member's entry, and swaps CurrPrevPos from {B0, P} to
+ * {B0 + 384, B0 + 320}: the state that three single reservations in join
+ * order would have left.  A's record starts at B0 with prev-link P, B's at
+ * B0 + 120 with prev-link B0, and C's at B0 + 320 with prev-link B0 + 120.
+ * A hands B and C their positions through their own insertion slots.
+ *
+ * The caller holds an insertion slot and has passed the RedoRecPtr and
+ * fullPageWrites check, and we are in a critical section.  Once joined, a
+ * backend is committed to its record: its bytes are in the group total.
+ *
+ * Ordering: our slot claim, then our join, are full-barrier operations; the
+ * leader's close reads the last of the joins on the same word, so every
+ * member's slot claim happens before the leader's swap publishes the new
+ * head.  WaitXLogInsertionsToFinish reads the head before scanning slots,
+ * so it cannot miss a member that is still waiting for its position.
+ */
+static void
+ReserveXLogInsertLocationGrouped(int size, XLogRecPtr *StartPos,
+								 XLogRecPtr *EndPos, XLogRecPtr *PrevPtr)
+{
+	XLogCtlInsert *Insert = &XLogCtl->Insert;
+	WALInsertSlot *myslot;
+	WALJoinSlot *js;
+	int			j;
+	int			rounds = 0;
+	uint64		old;
+	int			member;
+	uint64		offset;
+	uint64		startbytepos;
+	uint64		prevbytepos;
+
+	/* the leader's private copy of the group's entries */
+	static uint64 offsets[NUM_WAL_INSERT_SLOTS];
+	static int	slots[NUM_WAL_INSERT_SLOTS];
+
+	size = MAXALIGN(size);
+	Assert(size > SizeOfXLogRecord && size <= WAL_GROUP_MAX_RECORD);
+	Assert(MySlotNo >= 0);
+	myslot = &WALInsertSlots[MySlotNo].s;
+
+	/* the join below is a full barrier, so the leader sees this reset */
+	pg_atomic_write_u32(&myslot->groupReady, 0);
+
+	/*
+	 * Join a group.  Read the state first and add only if it is open: after
+	 * our own add has returned CLOSED we cannot read an older value, so we
+	 * make at most one failed add per closed period of a join slot.  With at
+	 * most NUM_WAL_INSERT_SLOTS members and as many failed adds, of at most
+	 * WAL_GROUP_MAX_RECORD bytes each, neither field can carry.
+	 */
+	j = (MyProcNumber == INVALID_PROC_NUMBER ? 0 : MyProcNumber) % WAL_JOIN_SLOTS;
+	for (;;)
+	{
+		js = &WALJoinSlots[j];
+		old = pg_atomic_read_u64(&js->state);
+		if ((old & WAL_JOIN_CLOSED) == 0)
+		{
+			old = pg_atomic_fetch_add_u64(&js->state, WAL_JOIN_COUNT_ONE + size);
+			if ((old & WAL_JOIN_CLOSED) == 0)
+				break;
+		}
+		/* that group is being reserved: try the next join slot */
+		j = (j + 1) % WAL_JOIN_SLOTS;
+		if (++rounds % WAL_JOIN_SLOTS == 0)
+			pg_spin_delay();
+	}
+	Assert((old & WAL_JOIN_GUARD) == 0);
+	member = WAL_JOIN_COUNT(old);
+	offset = old & WAL_JOIN_BYTES_MASK;
+	Assert(member < NUM_WAL_INSERT_SLOTS);
+
+	if (member > 0)
+	{
+		int			spins;
+
+		/* publish our entry; the leader waits for it */
+		pg_atomic_write_u64(&js->entries[member],
+							(offset << 16) | (uint64) (MySlotNo + 1));
+
+		/* wait for the leader to hand us our position */
+		for (spins = 0; spins < WAL_INSERT_SPINS * 4; spins++)
+		{
+			if (pg_atomic_read_u32(&myslot->groupReady) != 0)
+				break;
+			pg_spin_delay();
+		}
+		if (pg_atomic_read_u32(&myslot->groupReady) == 0)
+		{
+			if (MyProc == NULL)
+			{
+				while (pg_atomic_read_u32(&myslot->groupReady) == 0)
+					pg_usleep(10);
+			}
+			else
+			{
+				ConditionVariablePrepareToSleep(&myslot->cv);
+				for (;;)
+				{
+					/* ask to be woken, then check again; see the leader */
+					pg_atomic_write_u32(&myslot->wakeup, 1);
+					pg_memory_barrier();
+					if (pg_atomic_read_u32(&myslot->groupReady) != 0)
+						break;
+					WALInsertSleep(&myslot->cv, WAIT_EVENT_WAL_INSERT_GROUP);
+				}
+				ConditionVariableCancelSleep();
+			}
+		}
+		pg_read_barrier();
+		startbytepos = myslot->groupStart;
+		prevbytepos = myslot->groupPrev;
+	}
+	else
+	{
+		pg_pair128	pos;
+		pg_pair128	newpos;
+		uint64		closed;
+		uint64		total;
+		int			n;
+		int			i;
+		int			backoff = 1;
+
+		/* we lead.  If this join slot was busy last time, let others join */
+		if (js->lastGroupSize > 1)
+		{
+			int			spins;
+
+			for (spins = 0; spins < WAL_GROUP_GATHER_SPINS; spins++)
+				pg_spin_delay();
+		}
+
+		/* close the group; this reads the last join, a full barrier */
+		closed = pg_atomic_exchange_u64(&js->state, WAL_JOIN_CLOSED);
+		Assert((closed & (WAL_JOIN_CLOSED | WAL_JOIN_GUARD)) == 0);
+		n = WAL_JOIN_COUNT(closed);
+		total = closed & WAL_JOIN_BYTES_MASK;
+		Assert(n >= 1 && n <= NUM_WAL_INSERT_SLOTS);
+
+		/*
+		 * Copy every member's entry, waiting for any not yet written, and
+		 * clear it for the next group.
+		 */
+		offsets[0] = 0;
+		slots[0] = MySlotNo;
+		for (i = 1; i < n; i++)
+		{
+			uint64		e;
+			int			spins = 0;
+
+			while ((e = pg_atomic_read_u64(&js->entries[i])) == 0)
+			{
+				/* the member is between its join and its entry */
+				if (++spins < 1000)
+					pg_spin_delay();
+				else
+					pg_usleep(10);
+			}
+			offsets[i] = e >> 16;
+			slots[i] = (int) (e & 0xFFFF) - 1;
+			Assert(offsets[i] > offsets[i - 1] && offsets[i] < total);
+			Assert(slots[i] >= 0 && slots[i] < NUM_WAL_INSERT_SLOTS);
+			pg_atomic_write_u64(&js->entries[i], 0);
+		}
+
+		/* reopen; the barrier orders the cleared entries before it */
+		js->lastGroupSize = n;
+		pg_atomic_write_membarrier_u64(&js->state, 0);
+
+		/* reserve the whole group, as ReserveXLogInsertLocation does */
+		pg_atomic_pair128_prepare_compare_exchange(&Insert->CurrPrevPos, &pos);
+		for (;;)
+		{
+			newpos.first = pos.first + total;
+			newpos.second = pos.first + offsets[n - 1];
+			if (pg_atomic_pair128_perform_compare_exchange(&Insert->CurrPrevPos,
+														   &pos, newpos))
+				break;
+			{
+				int			spins = backoff + (MyProcNumber & (backoff - 1));
+
+				while (spins-- > 0)
+					pg_spin_delay();
+				if (backoff < WAL_RESERVE_MAX_BACKOFF)
+					backoff <<= 1;
+				pg_atomic_pair128_cancel_compare_exchange(&Insert->CurrPrevPos);
+				pg_atomic_pair128_prepare_compare_exchange(&Insert->CurrPrevPos, &pos);
+			}
+		}
+		startbytepos = pos.first;
+		prevbytepos = pos.second;
+
+		/*
+		 * Hand every member its position before copying our own record:
+		 * copying might need a WAL buffer whose eviction waits for a member.
+		 */
+		for (i = 1; i < n; i++)
+		{
+			WALInsertSlot *ms = &WALInsertSlots[slots[i]].s;
+
+			ms->groupStart = startbytepos + offsets[i];
+			ms->groupPrev = startbytepos + offsets[i - 1];
+			pg_write_barrier();
+			pg_atomic_write_u32(&ms->groupReady, 1);
+			/* pairs with the member's barrier between wakeup and recheck */
+			pg_memory_barrier();
+			WALInsertSlotWakeup(ms);
+		}
+	}
+
+	*StartPos = XLogBytePosToRecPtr(startbytepos);
+	*EndPos = XLogBytePosToEndRecPtr(startbytepos + size);
+	*PrevPtr = XLogBytePosToRecPtr(prevbytepos);
+
+	Assert(prevbytepos < startbytepos);
+	Assert(XLogRecPtrToBytePos(*StartPos) == startbytepos);
+	Assert(XLogRecPtrToBytePos(*EndPos) == startbytepos + size);
 	Assert(XLogRecPtrToBytePos(*PrevPtr) == prevbytepos);
 }
 
@@ -5729,6 +6010,9 @@ XLOGShmemRequest(void *arg)
 
 	/* WAL insertion slots, plus alignment */
 	size = add_size(size, mul_size(sizeof(WALInsertSlotPadded), NUM_WAL_INSERT_SLOTS + 1));
+	/* join slots for grouped reservation, plus alignment */
+	size = add_size(size, mul_size(sizeof(WALJoinSlot), WAL_JOIN_SLOTS));
+	size = add_size(size, PG_CACHE_LINE_SIZE);
 	/* xlblocks array */
 	size = add_size(size, mul_size(sizeof(pg_atomic_uint64), XLOGbuffers));
 	/* extra alignment padding for XLOG I/O buffers */
@@ -5796,6 +6080,21 @@ XLOGShmemInit(void *arg)
 		pg_atomic_init_u64(&WALInsertSlots[i].s.lastImportantAt, InvalidXLogRecPtr);
 		pg_atomic_init_u32(&WALInsertSlots[i].s.wakeup, 0);
 		ConditionVariableInit(&WALInsertSlots[i].s.cv);
+		WALInsertSlots[i].s.groupStart = 0;
+		WALInsertSlots[i].s.groupPrev = 0;
+		pg_atomic_init_u32(&WALInsertSlots[i].s.groupReady, 0);
+	}
+
+	/* join slots, each starting on its own cache line */
+	allocptr = (char *) TYPEALIGN(PG_CACHE_LINE_SIZE, allocptr);
+	WALJoinSlots = XLogCtl->Insert.WALJoinSlots = (WALJoinSlot *) allocptr;
+	allocptr += sizeof(WALJoinSlot) * WAL_JOIN_SLOTS;
+	for (i = 0; i < WAL_JOIN_SLOTS; i++)
+	{
+		pg_atomic_init_u64(&WALJoinSlots[i].state, 0);
+		WALJoinSlots[i].lastGroupSize = 0;
+		for (int k = 0; k < NUM_WAL_INSERT_SLOTS; k++)
+			pg_atomic_init_u64(&WALJoinSlots[i].entries[k], 0);
 	}
 	pg_atomic_init_u32(&XLogCtl->Insert.exclusive, 0);
 	ConditionVariableInit(&XLogCtl->Insert.exclusiveCV);
@@ -5833,6 +6132,7 @@ static void
 XLOGShmemAttach(void *arg)
 {
 	WALInsertSlots = XLogCtl->Insert.WALInsertSlots;
+	WALJoinSlots = XLogCtl->Insert.WALJoinSlots;
 }
 
 /*

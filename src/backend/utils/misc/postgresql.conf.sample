@@ -261,6 +261,7 @@
 #full_page_writes = on                  # recover from partial page writes
 #wal_log_hints = off                    # also do full page writes of non-critical updates
 #wal_early_writeback = on               # start writeback of WAL as soon as it is written
+#wal_grouped_reservation = on           # reserve WAL space for small records in groups
 #wal_pipelined_flush = on               # write WAL while another backend syncs it
                                         # (change requires restart)
                                         # (change requires restart)
