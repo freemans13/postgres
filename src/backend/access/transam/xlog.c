@@ -1936,9 +1936,15 @@ WALInsertSlotClaim(void)
 		 * once WAL insertion is allowed, because position 0 maps past the
 		 * first page header.
 		 */
-		if (likely(lastReservedEnd != InvalidXLogRecPtr))
-			lowerBound = lastReservedEnd;
-		else
+		/*
+		 * Flushers publish how far insertions have finished, which is also
+		 * below anything we can reserve.  Under commit load it is fresher
+		 * than our own last end, so fewer flushers wait on our slot, and it
+		 * changes far less often than the reservation head.
+		 */
+		lowerBound = Max(lastReservedEnd,
+						 pg_atomic_read_u64(&XLogCtl->logInsertResult));
+		if (unlikely(lowerBound == InvalidXLogRecPtr))
 			lowerBound = InsertingAtFor(XLogBytePosToRecPtr(pg_atomic_pair128_read_first(&Insert->CurrPrevPos)));
 		Assert(lowerBound != InvalidXLogRecPtr);
 
