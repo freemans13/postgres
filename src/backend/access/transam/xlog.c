@@ -132,6 +132,7 @@ bool		fullPageWrites = true;
 bool		wal_log_hints = false;
 bool		wal_early_writeback = true;
 bool		wal_grouped_reservation = true;
+int			wal_group_join_slots = 8;
 bool		wal_pipelined_flush = true;
 int			wal_compression = WAL_COMPRESSION_NONE;
 char	   *wal_consistency_checking_string = NULL;
@@ -421,7 +422,7 @@ typedef union WALInsertSlotPadded
  * member also publishes an entry: its offset in the group and its insertion
  * slot, as (offset << 16) | (slot + 1), with 0 meaning "not yet written".
  */
-#define WAL_JOIN_SLOTS			8
+#define WAL_JOIN_SLOTS			16
 #define WAL_GROUP_MAX_RECORD	8192
 #define WAL_JOIN_CLOSED			(UINT64CONST(1) << 63)
 #define WAL_JOIN_GUARD			(UINT64CONST(0x7F) << 56)
@@ -963,6 +964,18 @@ XLogInsertRecord(XLogRecData *rdata,
 	 *
 	 *----------
 	 */
+	/*
+	 * Injection points in the grouped reservation run inside the critical
+	 * section, so load them here.  (No-ops unless built with injection
+	 * points.)
+	 */
+	if (wal_grouped_reservation && class == WALINSERT_NORMAL)
+	{
+		INJECTION_POINT_LOAD("wal-group-member-before-entry");
+		INJECTION_POINT_LOAD("wal-group-leader-before-close");
+		INJECTION_POINT_LOAD("wal-group-leader-after-close");
+	}
+
 	START_CRIT_SECTION();
 
 	if (likely(class == WALINSERT_NORMAL))
@@ -1388,6 +1401,7 @@ ReserveXLogInsertLocationGrouped(int size, XLogRecPtr *StartPos,
 	XLogCtlInsert *Insert = &XLogCtl->Insert;
 	WALInsertSlot *myslot;
 	WALJoinSlot *js;
+	int			nslots;
 	int			j;
 	int			rounds = 0;
 	uint64		old;
@@ -1415,7 +1429,8 @@ ReserveXLogInsertLocationGrouped(int size, XLogRecPtr *StartPos,
 	 * most NUM_WAL_INSERT_SLOTS members and as many failed adds, of at most
 	 * WAL_GROUP_MAX_RECORD bytes each, neither field can carry.
 	 */
-	j = (MyProcNumber == INVALID_PROC_NUMBER ? 0 : MyProcNumber) % WAL_JOIN_SLOTS;
+	nslots = Min(Max(wal_group_join_slots, 1), WAL_JOIN_SLOTS);
+	j = (MyProcNumber == INVALID_PROC_NUMBER ? 0 : MyProcNumber) % nslots;
 	for (;;)
 	{
 		js = &WALJoinSlots[j];
@@ -1427,8 +1442,8 @@ ReserveXLogInsertLocationGrouped(int size, XLogRecPtr *StartPos,
 				break;
 		}
 		/* that group is being reserved: try the next join slot */
-		j = (j + 1) % WAL_JOIN_SLOTS;
-		if (++rounds % WAL_JOIN_SLOTS == 0)
+		j = (j + 1) % nslots;
+		if (++rounds % nslots == 0)
 			pg_spin_delay();
 	}
 	Assert((old & WAL_JOIN_GUARD) == 0);
@@ -1439,6 +1454,8 @@ ReserveXLogInsertLocationGrouped(int size, XLogRecPtr *StartPos,
 	if (member > 0)
 	{
 		int			spins;
+
+		INJECTION_POINT_CACHED("wal-group-member-before-entry", NULL);
 
 		/* publish our entry; the leader waits for it */
 		pg_atomic_write_u64(&js->entries[member],
@@ -1496,8 +1513,12 @@ ReserveXLogInsertLocationGrouped(int size, XLogRecPtr *StartPos,
 				pg_spin_delay();
 		}
 
+		INJECTION_POINT_CACHED("wal-group-leader-before-close", NULL);
+
 		/* close the group; this reads the last join, a full barrier */
 		closed = pg_atomic_exchange_u64(&js->state, WAL_JOIN_CLOSED);
+
+		INJECTION_POINT_CACHED("wal-group-leader-after-close", NULL);
 		Assert((closed & (WAL_JOIN_CLOSED | WAL_JOIN_GUARD)) == 0);
 		n = WAL_JOIN_COUNT(closed);
 		total = closed & WAL_JOIN_BYTES_MASK;

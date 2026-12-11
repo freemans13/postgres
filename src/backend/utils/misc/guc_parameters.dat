@@ -3503,6 +3503,15 @@
   boot_val => 'true',
 },
 
+{ name => 'wal_group_join_slots', type => 'int', context => 'PGC_SIGHUP', group => 'DEVELOPER_OPTIONS',
+  short_desc => 'Sets how many join slots grouped WAL reservation spreads inserters over.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'wal_group_join_slots',
+  boot_val => '8',
+  min => '1',
+  max => '16',
+},
+
 { name => 'wal_grouped_reservation', type => 'bool', context => 'PGC_SIGHUP', group => 'WAL_SETTINGS',
   short_desc => 'Reserves space for small WAL records in groups, so that concurrent inserters share one update of the insert position.',
   variable => 'wal_grouped_reservation',

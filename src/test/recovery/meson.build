@@ -70,6 +70,7 @@ tests += {
       't/060_multixact_crashed_updater.pl',
       't/061_recovery_target_prefetch.pl',
       't/062_wal_reservation.pl',
+      't/063_wal_grouped_reservation.pl',
     ],
   },
 }

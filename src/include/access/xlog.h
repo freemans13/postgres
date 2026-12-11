@@ -49,6 +49,7 @@ extern PGDLLIMPORT bool fullPageWrites;
 extern PGDLLIMPORT bool wal_log_hints;
 extern PGDLLIMPORT bool wal_early_writeback;
 extern PGDLLIMPORT bool wal_grouped_reservation;
+extern PGDLLIMPORT int wal_group_join_slots;
 extern PGDLLIMPORT bool wal_pipelined_flush;
 extern PGDLLIMPORT int wal_compression;
 extern PGDLLIMPORT bool wal_init_zero;
