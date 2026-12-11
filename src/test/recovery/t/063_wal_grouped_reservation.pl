@@ -39,6 +39,8 @@ wal_grouped_reservation = on
 wal_group_join_slots = 1
 autovacuum = off
 checkpoint_timeout = 1h
+max_wal_size = 4GB
+wal_keep_size = 4GB
 ]);
 $node->start;
 
@@ -205,7 +207,7 @@ foreach my $nslots (1, 16)
 		[qr{^$}],
 		"concurrent small inserts with $nslots join slots",
 		{
-			"063_insert" =>
+			"063_insert_$nslots" =>
 			  q(INSERT INTO u (c, pad) VALUES (:client_id, repeat('x', 1 + :client_id % 50));)
 		});
 }
@@ -216,7 +218,6 @@ foreach my $nslots (1, 16)
 ########
 my $end_lsn =
   $node->safe_psql('postgres', 'SELECT pg_current_wal_flush_lsn()');
-$node->safe_psql('postgres', 'CHECKPOINT');
 my ($stdout, $stderr);
 IPC::Run::run [
 	'pg_waldump',
@@ -226,16 +227,17 @@ IPC::Run::run [
   ],
   '>' => \$stdout,
   '2>' => \$stderr;
-is($stderr, '', 'pg_waldump reads every record written with grouped reservation');
+is($stderr, '', 'pg_waldump reads every record written with grouped reservation')
+  or diag("pg_waldump: $stderr");
 my $grp = () = $stdout =~ /prefix "grp"/g;
 is($grp, 5, 'all five paused messages are in the WAL');
 
 is( $node->safe_psql(
 		'postgres',
-		q(SELECT count(*) FROM (SELECT bt_index_check(c.oid, true)
+		q(SELECT count(*) > 0 FROM (SELECT bt_index_check(c.oid, true)
 		    FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
 		    JOIN pg_am a ON a.oid = c.relam
-		   WHERE a.amname = 'btree' AND c.relpersistence = 'p') s) > 0),
+		   WHERE a.amname = 'btree' AND c.relpersistence = 'p') s)),
 	't',
 	'amcheck passes on every btree index');
 
