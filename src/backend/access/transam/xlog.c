@@ -168,6 +168,9 @@ int			wal_segment_size = DEFAULT_XLOG_SEG_SIZE;
 /* most pauses a backend waits after a failed WAL space reservation */
 #define WAL_RESERVE_MAX_BACKOFF	32
 
+/* WAL buffer pages a backend sets up beyond the one it needs, if free */
+#define WAL_INIT_AHEAD_PAGES	16
+
 /*
  * Max distance from last checkpoint, before triggering a new xlog-based
  * checkpoint.
@@ -2335,6 +2338,7 @@ AdvanceXLInsertBuffer(XLogRecPtr upto, TimeLineID tli, bool opportunistic)
 	XLogRecPtr	NewPageBeginPtr;
 	XLogPageHeader NewPage;
 	XLogRecPtr	finishedUpto;
+	XLogRecPtr	aheadUpTo;
 	int			npages pg_attribute_unused() = 0;
 
 	LWLockAcquire(WALBufMappingLock, LW_EXCLUSIVE);
@@ -2343,8 +2347,21 @@ AdvanceXLInsertBuffer(XLogRecPtr upto, TimeLineID tli, bool opportunistic)
 	 * Now that we have the lock, check if someone initialized the page
 	 * already.
 	 */
-	while (upto >= XLogCtl->InitializedUpTo || opportunistic)
+	/*
+	 * Besides the page we need, set up to WAL_INIT_AHEAD_PAGES more while we
+	 * hold the lock, as long as their old contents are already written.  The
+	 * WAL writer does this too, but only every wal_writer_delay; under heavy
+	 * insertion, every backend that crosses a page boundary otherwise queues
+	 * on WALBufMappingLock for one page.
+	 */
+	aheadUpTo = opportunistic ? InvalidXLogRecPtr :
+		upto + WAL_INIT_AHEAD_PAGES * (XLogRecPtr) XLOG_BLCKSZ;
+
+	while (upto >= XLogCtl->InitializedUpTo || opportunistic ||
+		   aheadUpTo >= XLogCtl->InitializedUpTo)
 	{
+		bool		ahead = !opportunistic && upto < XLogCtl->InitializedUpTo;
+
 		nextidx = XLogRecPtrToBufIdx(XLogCtl->InitializedUpTo);
 
 		/*
@@ -2353,13 +2370,16 @@ AdvanceXLInsertBuffer(XLogRecPtr upto, TimeLineID tli, bool opportunistic)
 		 * already written out.
 		 */
 		OldPageRqstPtr = pg_atomic_read_u64(&XLogCtl->xlblocks[nextidx]);
+		if (ahead && LogwrtResult.Write < OldPageRqstPtr)
+			RefreshXLogWriteResult(LogwrtResult);
 		if (LogwrtResult.Write < OldPageRqstPtr)
 		{
 			/*
 			 * Nope, got work to do. If we just want to pre-initialize as much
-			 * as we can without flushing, give up now.
+			 * as we can without flushing, give up now.  The same goes for
+			 * pages beyond the one we need.
 			 */
-			if (opportunistic)
+			if (opportunistic || ahead)
 				break;
 
 			/* Advance shared memory write request position */
