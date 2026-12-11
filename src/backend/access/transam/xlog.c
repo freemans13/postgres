@@ -743,6 +743,7 @@ static void XLogWrite(XLogwrtRqst WriteRqst, TimeLineID tli, bool flexible);
 static void XLogSyncWritten(TimeLineID tli);
 static void XLogSyncFileClose(void);
 static void XLogFlushPipelined(XLogRecPtr record, TimeLineID insertTLI);
+static void XLogSyncIfBehind(TimeLineID tli);
 
 /*
  * With pipelined flushing, writing WAL to the kernel (under WALWriteLock) and
@@ -2369,6 +2370,7 @@ AdvanceXLInsertBuffer(XLogRecPtr upto, TimeLineID tli, bool opportunistic)
 					WriteRqst.Flush = InvalidXLogRecPtr;
 					XLogWrite(WriteRqst, tli, false);
 					LWLockRelease(WALWriteLock);
+					XLogSyncIfBehind(tli);
 					pgWalUsage.wal_buffers_full++;
 					TRACE_POSTGRESQL_WAL_BUFFER_WRITE_DIRTY_DONE();
 
@@ -3038,6 +3040,37 @@ XLogSyncWritten(TimeLineID tli)
 }
 
 /*
+ * With pipelined flushing, keep the WAL that has been written but not yet
+ * synced to about one segment.  The non-pipelined path gets that bound by
+ * syncing each segment as it fills; without it, how long written WAL waits
+ * for a sync would be up to the kernel, which changes when asynchronously
+ * committed WAL reaches disk.  Called after a write, holding no WAL locks.
+ */
+static void
+XLogSyncIfBehind(TimeLineID tli)
+{
+	XLogRecPtr	written;
+	XLogRecPtr	flushed;
+
+	if (!XLogPipelinedFlush())
+		return;
+
+	flushed = pg_atomic_read_u64(&XLogCtl->logFlushResult);
+	pg_read_barrier();
+	written = pg_atomic_read_u64(&XLogCtl->logWriteResult);
+	if (written - flushed <= wal_segment_size)
+		return;
+
+	LWLockAcquire(WALFlushLock, LW_EXCLUSIVE);
+	flushed = pg_atomic_read_u64(&XLogCtl->logFlushResult);
+	pg_read_barrier();
+	written = pg_atomic_read_u64(&XLogCtl->logWriteResult);
+	if (written - flushed > wal_segment_size)
+		XLogSyncWritten(tli);
+	LWLockRelease(WALFlushLock);
+}
+
+/*
  * XLogFlush() for pipelined flushing: first make sure the WAL up to 'record'
  * has been written to the kernel, under WALWriteLock, then make it durable,
  * under WALFlushLock.  The two locks are never held together, so backends
@@ -3078,6 +3111,20 @@ XLogFlushPipelined(XLogRecPtr record, TimeLineID insertTLI)
 				XLogWrite(WriteRqst, insertTLI, false);
 			}
 			LWLockRelease(WALWriteLock);
+
+			/*
+			 * If 'record' is past the end of the WAL that has been inserted
+			 * (a corrupted page LSN can do that), no amount of writing will
+			 * reach it.  Sync what there is and return, so that XLogFlush()
+			 * reports the error as it always has, instead of looping here.
+			 */
+			if (insertpos < record)
+			{
+				LWLockAcquire(WALFlushLock, LW_EXCLUSIVE);
+				XLogSyncWritten(insertTLI);
+				LWLockRelease(WALFlushLock);
+				break;
+			}
 			continue;
 		}
 
@@ -3635,6 +3682,8 @@ XLogBackgroundFlush(void)
 			XLogSyncWritten(insertTLI);
 			LWLockRelease(WALFlushLock);
 		}
+		else
+			XLogSyncIfBehind(insertTLI);
 	}
 	else
 	{
