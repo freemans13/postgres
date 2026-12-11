@@ -40,8 +40,15 @@ if (!$node->check_extension('injection_points'))
 
 $node->safe_psql('postgres', q(CREATE EXTENSION injection_points));
 $node->safe_psql('postgres', q(CREATE EXTENSION amcheck));
-$node->safe_psql('postgres',
-	q(CREATE TABLE t (i int PRIMARY KEY, who text NOT NULL)));
+# One table per session: a backend paused inside WAL insertion holds the
+# content lock of the heap page it is inserting into.
+foreach my $tab (qw(t_leader t_member t_third t_closed t_late))
+{
+	$node->safe_psql('postgres',
+		"CREATE TABLE $tab (i int PRIMARY KEY, who text NOT NULL)");
+}
+my $all_rows = q(SELECT (SELECT count(*) FROM t_leader) + (SELECT count(*) FROM t_member)
+	+ (SELECT count(*) FROM t_third) + (SELECT count(*) FROM t_closed) + (SELECT count(*) FROM t_late));
 my $start_lsn =
   $node->safe_psql('postgres', 'SELECT pg_current_wal_insert_lsn()');
 
@@ -84,14 +91,14 @@ $member->query_safe(
 # The leader joins an empty group and stops before closing it.
 $leader->query_until(
 	qr/started/, q(\echo started
-INSERT INTO t VALUES (1, 'leader');
+INSERT INTO t_leader VALUES (1, 'leader');
 ));
 wait_for_point($leader_pid, 'wal-group-leader-before-close');
 
 # The member joins the same group as member 1 and stops before its entry.
 $member->query_until(
 	qr/started/, q(\echo started
-INSERT INTO t VALUES (2, 'member');
+INSERT INTO t_member VALUES (2, 'member');
 ));
 wait_for_point($member_pid, 'wal-group-member-before-entry');
 
@@ -99,7 +106,7 @@ wait_for_point($member_pid, 'wal-group-member-before-entry');
 my $third = $node->background_psql('postgres');
 $third->query_until(
 	qr/started/, q(\echo started
-INSERT INTO t VALUES (3, 'third');
+INSERT INTO t_third VALUES (3, 'third');
 ));
 
 # Let the leader close the group.  It has entry 2 but not entry 1, so it
@@ -116,7 +123,7 @@ $node->safe_psql('postgres',
 $leader->quit;
 $member->quit;
 $third->quit;
-$node->poll_query_until('postgres', 'SELECT count(*) = 3 FROM t')
+$node->poll_query_until('postgres', "SELECT ($all_rows) = 3")
   or die 'the group did not complete';
 pass('a group with a late entry completes');
 
@@ -132,7 +139,7 @@ $leader->query_safe(
 	  SELECT injection_points_load('wal-group-leader-after-close')));
 $leader->query_until(
 	qr/started/, q(\echo started
-INSERT INTO t VALUES (10, 'closed-leader');
+INSERT INTO t_closed VALUES (10, 'closed-leader');
 ));
 wait_for_point($leader_pid, 'wal-group-leader-after-close');
 
@@ -140,7 +147,7 @@ my $late = $node->background_psql('postgres');
 my $late_pid = $late->query_safe('SELECT pg_backend_pid()');
 $late->query_until(
 	qr/started/, q(\echo started
-INSERT INTO t VALUES (11, 'late');
+INSERT INTO t_late VALUES (11, 'late');
 ));
 usleep(500_000);
 ok(still_active($late_pid),
@@ -150,7 +157,7 @@ $node->safe_psql('postgres',
 	"SELECT injection_points_wakeup('wal-group-leader-after-close')");
 $leader->quit;
 $late->quit;
-$node->poll_query_until('postgres', 'SELECT count(*) = 5 FROM t')
+$node->poll_query_until('postgres', "SELECT ($all_rows) = 5")
   or die 'inserts after a closed slot did not complete';
 pass('inserters join a new group once the slot reopens');
 
@@ -205,7 +212,7 @@ is( $node->safe_psql(
 # And after a crash, recovery replays it all.
 $node->stop('immediate');
 $node->start;
-is($node->safe_psql('postgres', 'SELECT count(*) FROM t'),
+is($node->safe_psql('postgres', "SELECT $all_rows"),
 	'5', 'all paused inserts survive crash recovery');
 ok($node->safe_psql('postgres', 'SELECT count(*) FROM u') > 0,
 	'concurrent inserts survive crash recovery');
