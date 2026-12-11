@@ -133,6 +133,7 @@ bool		wal_log_hints = false;
 bool		wal_early_writeback = true;
 bool		wal_grouped_reservation = true;
 int			wal_group_join_slots = 8;
+bool		wal_group_direct_first = true;
 bool		wal_pipelined_flush = true;
 int			wal_compression = WAL_COMPRESSION_NONE;
 char	   *wal_consistency_checking_string = NULL;
@@ -433,6 +434,19 @@ typedef union WALInsertSlotPadded
 
 /* how long a leader lets others join, when its join slot was busy last time */
 #define WAL_GROUP_GATHER_SPINS	16
+
+/*
+ * A leader's longest pause after a failed reservation.  It is shorter than
+ * WAL_RESERVE_MAX_BACKOFF: only one leader per join slot competes, and its
+ * whole group waits while it pauses.
+ */
+#define WAL_GROUP_LEADER_MAX_BACKOFF	4
+
+/*
+ * After a backend fails to reserve alone, it joins groups for this many
+ * records before it tries alone again.
+ */
+#define WAL_GROUP_RUN			64
 
 typedef struct WALJoinSlot
 {
@@ -854,6 +868,12 @@ static uint64 XLogRecPtrToBytePos(XLogRecPtr ptr);
 
 static void WALInsertSlotClaim(void);
 static void WALInsertSlotRelease(void);
+
+/*
+ * The end of this backend's last reservation: a lower bound for any position
+ * it reserves later, so claiming a slot need not read the shared head.
+ */
+static XLogRecPtr lastReservedEnd = InvalidXLogRecPtr;
 static void WALInsertSlotUpdateInsertingAt(XLogRecPtr insertingAt);
 static XLogRecPtr WALInsertSlotWait(int slotno, XLogRecPtr upto);
 static inline void WALInsertSlotWakeup(WALInsertSlot *slot);
@@ -1023,6 +1043,8 @@ XLogInsertRecord(XLogRecData *rdata,
 		else
 			ReserveXLogInsertLocation(rechdr->xl_tot_len, &StartPos, &EndPos,
 									  &rechdr->xl_prev);
+
+		lastReservedEnd = EndPos;
 
 		/*
 		 * Advertise where we start, so that nobody flushing WAL up to our
@@ -1402,10 +1424,39 @@ ReserveXLogInsertLocationGrouped(int size, XLogRecPtr *StartPos,
 	static uint64 offsets[NUM_WAL_INSERT_SLOTS];
 	static int	slots[NUM_WAL_INSERT_SLOTS];
 
+	/* records left to reserve in groups before trying alone again */
+	static int	groupRun = 0;
+
 	size = MAXALIGN(size);
 	Assert(size > SizeOfXLogRecord && size <= WAL_GROUP_MAX_RECORD);
 	Assert(MySlotNo >= 0);
 	myslot = &WALInsertSlots[MySlotNo].s;
+
+	/*
+	 * Without contention a group costs more than it saves, so first try to
+	 * reserve alone, with one compare-and-swap.  If that fails, others are
+	 * reserving too: join groups for the next WAL_GROUP_RUN records.
+	 */
+	if (groupRun > 0)
+		groupRun--;
+	else if (wal_group_direct_first)
+	{
+		pg_pair128	pos;
+		pg_pair128	newpos;
+
+		pg_atomic_pair128_prepare_compare_exchange(&Insert->CurrPrevPos, &pos);
+		newpos.first = pos.first + size;
+		newpos.second = pos.first;
+		if (pg_atomic_pair128_perform_compare_exchange(&Insert->CurrPrevPos,
+													   &pos, newpos))
+		{
+			startbytepos = pos.first;
+			prevbytepos = pos.second;
+			goto reserved;
+		}
+		pg_atomic_pair128_cancel_compare_exchange(&Insert->CurrPrevPos);
+		groupRun = WAL_GROUP_RUN;
+	}
 
 	/* the join below is a full barrier, so the leader sees this reset */
 	pg_atomic_write_u32(&myslot->groupReady, 0);
@@ -1561,7 +1612,7 @@ ReserveXLogInsertLocationGrouped(int size, XLogRecPtr *StartPos,
 
 				while (spins-- > 0)
 					pg_spin_delay();
-				if (backoff < WAL_RESERVE_MAX_BACKOFF)
+				if (backoff < WAL_GROUP_LEADER_MAX_BACKOFF)
 					backoff <<= 1;
 				pg_atomic_pair128_cancel_compare_exchange(&Insert->CurrPrevPos);
 				pg_atomic_pair128_prepare_compare_exchange(&Insert->CurrPrevPos, &pos);
@@ -1588,6 +1639,7 @@ ReserveXLogInsertLocationGrouped(int size, XLogRecPtr *StartPos,
 		}
 	}
 
+reserved:
 	*StartPos = XLogBytePosToRecPtr(startbytepos);
 	*EndPos = XLogBytePosToEndRecPtr(startbytepos + size);
 	*PrevPtr = XLogBytePosToRecPtr(prevbytepos);
@@ -1884,7 +1936,10 @@ WALInsertSlotClaim(void)
 		 * once WAL insertion is allowed, because position 0 maps past the
 		 * first page header.
 		 */
-		lowerBound = InsertingAtFor(XLogBytePosToRecPtr(pg_atomic_pair128_read_first(&Insert->CurrPrevPos)));
+		if (likely(lastReservedEnd != InvalidXLogRecPtr))
+			lowerBound = lastReservedEnd;
+		else
+			lowerBound = InsertingAtFor(XLogBytePosToRecPtr(pg_atomic_pair128_read_first(&Insert->CurrPrevPos)));
 		Assert(lowerBound != InvalidXLogRecPtr);
 
 		for (;;)

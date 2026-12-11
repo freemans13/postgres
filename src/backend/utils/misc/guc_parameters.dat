@@ -3503,6 +3503,14 @@
   boot_val => 'true',
 },
 
+{ name => 'wal_group_direct_first', type => 'bool', context => 'PGC_SIGHUP', group => 'DEVELOPER_OPTIONS',
+  short_desc => 'Tries to reserve WAL alone before joining a group.',
+  long_desc => 'With this off, every small record reserves WAL space through a group, which tests use to exercise the group protocol.',
+  flags => 'GUC_NOT_IN_SAMPLE',
+  variable => 'wal_group_direct_first',
+  boot_val => 'true',
+},
+
 { name => 'wal_group_join_slots', type => 'int', context => 'PGC_SIGHUP', group => 'DEVELOPER_OPTIONS',
   short_desc => 'Sets how many join slots grouped WAL reservation spreads inserters over.',
   flags => 'GUC_NOT_IN_SAMPLE',

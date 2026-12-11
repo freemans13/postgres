@@ -37,6 +37,7 @@ $node->append_conf(
 	'postgresql.conf', q[
 wal_grouped_reservation = on
 wal_group_join_slots = 1
+wal_group_direct_first = off
 autovacuum = off
 checkpoint_timeout = 1h
 max_wal_size = 4GB
