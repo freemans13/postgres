@@ -85,6 +85,7 @@
 #include "replication/walreceiver.h"
 #include "replication/walsender.h"
 #include "storage/bufmgr.h"
+#include "storage/condition_variable.h"
 #include "storage/fd.h"
 #include "storage/ipc.h"
 #include "storage/large_object.h"
@@ -148,11 +149,16 @@ bool		XLOG_DEBUG = false;
 int			wal_segment_size = DEFAULT_XLOG_SEG_SIZE;
 
 /*
- * Number of WAL insertion locks to use. A higher value allows more insertions
- * to happen concurrently, but adds some CPU overhead to flushing the WAL,
- * which needs to iterate all the locks.
+ * Number of WAL insertion slots.  Each in-progress insertion owns one slot
+ * for as long as it copies its record into the WAL buffers.  It must be well
+ * above the number of insertions in flight at once, or inserters probe
+ * further to find a free slot.  WaitXLogInsertionsToFinish() reads every
+ * slot, so it should not be much bigger than that either.
  */
-#define NUM_XLOGINSERT_LOCKS  8
+#define NUM_WAL_INSERT_SLOTS	256
+
+/* how many times a waiter re-reads a slot before it sleeps */
+#define WAL_INSERT_SPINS		200
 
 /*
  * Max distance from last checkpoint, before triggering a new xlog-based
@@ -284,7 +290,7 @@ static XLogRecPtr RedoRecPtr;
  *
  * NB: Initially this is false, and there's no guarantee that it will be
  * initialized to any other value before it is first used. Any code that
- * makes use of it must recheck the value after obtaining a WALInsertLock,
+ * makes use of it must recheck the value after claiming a WAL insertion slot,
  * and respond appropriately if it turns out that the previous value wasn't
  * accurate.
  */
@@ -334,11 +340,12 @@ typedef struct XLogwrtResult
 } XLogwrtResult;
 
 /*
- * Inserting to WAL is protected by a small fixed number of WAL insertion
- * locks. To insert to the WAL, you must hold one of the locks - it doesn't
- * matter which one. To lock out other concurrent insertions, you must hold
- * of them. Each WAL insertion lock consists of a lightweight lock, plus an
- * indicator of how far the insertion has progressed (insertingAt).
+ * Each process inserting into the WAL holds one of NUM_WAL_INSERT_SLOTS
+ * insertion slots while it copies its record into the WAL buffers.  The slot
+ * holds an indicator of how far the insertion has progressed (insertingAt).
+ * To lock out concurrent insertions, a process takes WAL insertion
+ * exclusively, which waits for all slots to drain and holds off new
+ * insertions.  WALInsertSlotClaim() describes the protocol.
  *
  * The insertingAt values are read when a process wants to flush WAL from
  * the in-memory buffers to disk, to check that all the insertions to the
@@ -349,45 +356,39 @@ typedef struct XLogwrtResult
  * you're about to write out.
  *
  * This isn't just an optimization. If all the WAL buffers are dirty, an
- * inserter that's holding a WAL insert lock might need to evict an old WAL
- * buffer, which requires flushing the WAL. If it's possible for an inserter
- * to block on another inserter unnecessarily, deadlock can arise when two
- * inserters holding a WAL insert lock wait for each other to finish their
- * insertion.
- *
- * Small WAL records that don't cross a page boundary never update the value,
- * the WAL record is just copied to the page and the lock is released. But
- * to avoid the deadlock-scenario explained above, the indicator is always
- * updated before sleeping while holding an insertion lock.
+ * inserter that's holding a slot might need to evict an old WAL buffer,
+ * which requires flushing the WAL. If it's possible for an inserter to block
+ * on another inserter unnecessarily, deadlock can arise when two inserters
+ * wait for each other to finish their insertion.  So the indicator is
+ * always updated before an inserter sleeps for a WAL buffer.
  *
  * lastImportantAt contains the LSN of the last important WAL record inserted
- * using a given lock. This value is used to detect if there has been
+ * through a given slot. This value is used to detect if there has been
  * important WAL activity since the last time some action, like a checkpoint,
  * was performed - allowing to not repeat the action if not. The LSN is
  * updated for all insertions, unless the XLOG_MARK_UNIMPORTANT flag was
- * set. lastImportantAt is never cleared, only overwritten by the LSN of newer
- * records.  Tracking the WAL activity directly in WALInsertLock has the
- * advantage of not needing any additional locks to update the value.
+ * set. lastImportantAt is never cleared, and only ever advances.
  */
 typedef struct
 {
-	LWLock		lock;
+	/*
+	 * 0 when the slot is free.  Otherwise the owner is inserting, and every
+	 * byte of WAL before this position that the owner will write has been
+	 * written.  Set to a lower bound of the owner's start position when the
+	 * slot is claimed, before reserving, then advanced like insertingAt.
+	 */
 	pg_atomic_uint64 insertingAt;
-	XLogRecPtr	lastImportantAt;
-} WALInsertLock;
+	/* LSN of the last important record inserted through this slot */
+	pg_atomic_uint64 lastImportantAt;
+	/* set by a waiter that sleeps on slotCV until this slot moves */
+	pg_atomic_uint32 wakeup;
+} WALInsertSlot;
 
-/*
- * All the WAL insertion locks are allocated as an array in shared memory. We
- * force the array stride to be a power of 2, which saves a few cycles in
- * indexing, but more importantly also ensures that individual slots don't
- * cross cache line boundaries. (Of course, we have to also ensure that the
- * array start address is suitably aligned.)
- */
-typedef union WALInsertLockPadded
+typedef union WALInsertSlotPadded
 {
-	WALInsertLock l;
+	WALInsertSlot s;
 	char		pad[PG_CACHE_LINE_SIZE];
-} WALInsertLockPadded;
+} WALInsertSlotPadded;
 
 /*
  * Session status of running backup, used for sanity checks in SQL-callable
@@ -431,8 +432,8 @@ typedef struct XLogCtlInsert
 	 * actually affects WAL-logging by backends.  Checkpointer sets at startup
 	 * or after SIGHUP.
 	 *
-	 * To read these fields, you must hold an insertion lock. To modify them,
-	 * you must hold ALL the locks.
+	 * To read these fields, you must hold an insertion slot. To modify them,
+	 * you must hold WAL insertion exclusively.
 	 */
 	XLogRecPtr	RedoRecPtr;		/* current redo point for insertions */
 	bool		fullPageWrites;
@@ -446,9 +447,23 @@ typedef struct XLogCtlInsert
 	XLogRecPtr	lastBackupStart;
 
 	/*
-	 * WAL insertion locks.
+	 * Set while one process holds WAL insertion exclusively (see
+	 * WALInsertExclusiveAcquire).  Read on every insertion, after the
+	 * inserter has published its slot, so it sits with the read-mostly
+	 * fields above rather than with the reservation pair.
 	 */
-	WALInsertLockPadded *WALInsertLocks;
+	pg_atomic_uint32 exclusive;
+
+	/* WAL insertion slots, NUM_WAL_INSERT_SLOTS of them */
+	WALInsertSlotPadded *WALInsertSlots;
+
+	/* keep the condition variables off the read-mostly cache line */
+	char		pad2[PG_CACHE_LINE_SIZE];
+
+	/* sleepers waiting for an insertion slot to advance or free up */
+	ConditionVariable slotCV;
+	/* sleepers waiting for the exclusive flag to clear */
+	ConditionVariable exclusiveCV;
 } XLogCtlInsert;
 
 /* Read CurrBytePos without needing a snapshot of both reservation positions. */
@@ -581,8 +596,8 @@ typedef enum
 
 static XLogCtlData *XLogCtl = NULL;
 
-/* a private copy of XLogCtl->Insert.WALInsertLocks, for convenience */
-static WALInsertLockPadded *WALInsertLocks = NULL;
+/* a private copy of XLogCtl->Insert.WALInsertSlots, for convenience */
+static WALInsertSlotPadded *WALInsertSlots = NULL;
 
 /*
  * We maintain an image of pg_control in shared memory.
@@ -696,9 +711,9 @@ static TimeLineID openLogTLI = 0;
 static XLogRecPtr LocalMinRecoveryPoint;
 static bool updateMinRecoveryPoint = true;
 
-/* For WALInsertLockAcquire/Release functions */
-static int	MyLockNo = 0;
-static bool holdingAllLocks = false;
+/* For the WAL insertion slot functions */
+static int	MySlotNo = -1;		/* slot this process holds, or -1 */
+static bool holdingExclusive = false;	/* holding WAL insertion exclusively */
 
 #ifdef WAL_DEBUG
 static MemoryContext walDebugCxt = NULL;
@@ -758,10 +773,13 @@ static XLogRecPtr XLogBytePosToRecPtr(uint64 bytepos);
 static XLogRecPtr XLogBytePosToEndRecPtr(uint64 bytepos);
 static uint64 XLogRecPtrToBytePos(XLogRecPtr ptr);
 
-static void WALInsertLockAcquire(void);
-static void WALInsertLockAcquireExclusive(void);
-static void WALInsertLockRelease(void);
-static void WALInsertLockUpdateInsertingAt(XLogRecPtr insertingAt);
+static void WALInsertSlotClaim(void);
+static void WALInsertSlotRelease(void);
+static void WALInsertSlotUpdateInsertingAt(XLogRecPtr insertingAt);
+static XLogRecPtr WALInsertSlotWait(int slotno, XLogRecPtr upto);
+static void WALInsertExclusiveAcquire(void);
+static void WALInsertExclusiveRelease(void);
+static void WALInsertExclusiveWait(void);
 
 /*
  * Insert an XLOG record represented by an already-constructed chain of data
@@ -848,15 +866,14 @@ XLogInsertRecord(XLogRecData *rdata,
 	 *	  record in place. This can be done concurrently in multiple processes.
 	 *
 	 * To keep track of which insertions are still in-progress, each concurrent
-	 * inserter acquires an insertion lock. In addition to just indicating that
-	 * an insertion is in progress, the lock tells others how far the inserter
-	 * has progressed. There is a small fixed number of insertion locks,
-	 * determined by NUM_XLOGINSERT_LOCKS. When an inserter crosses a page
-	 * boundary, it updates the value stored in the lock to the how far it has
-	 * inserted, to allow the previous buffer to be flushed.
+	 * inserter claims an insertion slot. In addition to just indicating that
+	 * an insertion is in progress, the slot tells others how far the inserter
+	 * has progressed. When an inserter crosses a page boundary, it updates
+	 * the value stored in the slot to how far it has inserted, to allow the
+	 * previous buffer to be flushed.
 	 *
-	 * Holding onto an insertion lock also protects RedoRecPtr and
-	 * fullPageWrites from changing until the insertion is finished.
+	 * Holding an insertion slot also protects RedoRecPtr and fullPageWrites
+	 * from changing until the insertion is finished.
 	 *
 	 * Step 2 can usually be done completely in parallel. If the required WAL
 	 * page is not initialized yet, you have to grab WALBufMappingLock to
@@ -869,7 +886,12 @@ XLogInsertRecord(XLogRecData *rdata,
 
 	if (likely(class == WALINSERT_NORMAL))
 	{
-		WALInsertLockAcquire();
+		/*
+		 * Claim an insertion slot.  Once we hold one, RedoRecPtr,
+		 * fullPageWrites and runningBackups cannot change until we release
+		 * it, because changing them needs WAL insertion exclusively.
+		 */
+		WALInsertSlotClaim();
 
 		/*
 		 * Check to see if my copy of RedoRecPtr is out of date. If so, may
@@ -902,7 +924,7 @@ XLogInsertRecord(XLogRecData *rdata,
 			 * Oops, some buffer now needs to be backed up that the caller
 			 * didn't back up.  Start over.
 			 */
-			WALInsertLockRelease();
+			WALInsertSlotRelease();
 			END_CRIT_SECTION();
 			return InvalidXLogRecPtr;
 		}
@@ -914,6 +936,14 @@ XLogInsertRecord(XLogRecData *rdata,
 		ReserveXLogInsertLocation(rechdr->xl_tot_len, &StartPos, &EndPos,
 								  &rechdr->xl_prev);
 
+		/*
+		 * Advertise where we start, so that nobody flushing WAL up to our
+		 * start waits for our copy.  No barrier needed: a waiter that misses
+		 * this store is woken when we release the slot.
+		 */
+		pg_atomic_write_u64(&WALInsertSlots[MySlotNo].s.insertingAt,
+							InsertingAtFor(StartPos));
+
 		/* Normal records are always inserted. */
 		inserted = true;
 	}
@@ -921,7 +951,7 @@ XLogInsertRecord(XLogRecData *rdata,
 	{
 		/*
 		 * In order to insert an XLOG_SWITCH record, we need to hold all of
-		 * the WAL insertion locks, not just one, so that no one else can
+		 * WAL insertion exclusively, not just a slot, so that no one else can
 		 * begin inserting a record until we've figured out how much space
 		 * remains in the current WAL segment and claimed all of it.
 		 *
@@ -931,7 +961,8 @@ XLogInsertRecord(XLogRecData *rdata,
 		 * references, and an XLOG_SWITCH record never does.
 		 */
 		Assert(!XLogRecPtrIsValid(fpw_lsn));
-		WALInsertLockAcquireExclusive();
+		WALInsertExclusiveAcquire();
+		WALInsertSlotClaim();
 		inserted = ReserveXLogSwitch(&StartPos, &EndPos, &rechdr->xl_prev);
 	}
 	else
@@ -940,13 +971,14 @@ XLogInsertRecord(XLogRecData *rdata,
 
 		/*
 		 * We need to update both the local and shared copies of RedoRecPtr,
-		 * which means that we need to hold all the WAL insertion locks.
+		 * which means that we need to hold WAL insertion exclusively.
 		 * However, there can't be any buffer references, so as above, we need
 		 * not check RedoRecPtr before inserting the record; we just need to
 		 * update it afterwards.
 		 */
 		Assert(!XLogRecPtrIsValid(fpw_lsn));
-		WALInsertLockAcquireExclusive();
+		WALInsertExclusiveAcquire();
+		WALInsertSlotClaim();
 		ReserveXLogInsertLocation(rechdr->xl_tot_len, &StartPos, &EndPos,
 								  &rechdr->xl_prev);
 		RedoRecPtr = Insert->RedoRecPtr = StartPos;
@@ -978,11 +1010,8 @@ XLogInsertRecord(XLogRecData *rdata,
 		 * update the first one.
 		 */
 		if ((flags & XLOG_MARK_UNIMPORTANT) == 0)
-		{
-			int			lockno = holdingAllLocks ? 0 : MyLockNo;
-
-			WALInsertLocks[lockno].l.lastImportantAt = StartPos;
-		}
+			pg_atomic_monotonic_advance_u64(&WALInsertSlots[MySlotNo].s.lastImportantAt,
+											StartPos);
 	}
 	else
 	{
@@ -996,7 +1025,9 @@ XLogInsertRecord(XLogRecData *rdata,
 	/*
 	 * Done! Let others know that we're finished.
 	 */
-	WALInsertLockRelease();
+	WALInsertSlotRelease();
+	if (holdingExclusive)
+		WALInsertExclusiveRelease();
 
 	END_CRIT_SECTION();
 
@@ -1236,7 +1267,7 @@ ReserveXLogSwitch(XLogRecPtr *StartPos, XLogRecPtr *EndPos, XLogRecPtr *PrevPtr)
 	pg_pair128		newpos;
 
 	/*
-	 * Holding all the WAL insertion locks excludes other reserving inserters.
+	 * Holding WAL insertion exclusively excludes other reserving inserters.
 	 * In the spinlock path the reservation lock is held from loading the pair
 	 * until it is exchanged, so readers such as GetXLogInsertRecPtr() can
 	 * still be delayed by it, but those calls are not very frequent.
@@ -1399,7 +1430,7 @@ CopyXLogRecordToWAL(int write_len, bool isLogSwitch, XLogRecData *rdata,
 		{
 			/*
 			 * The minimal action to flush the page would be to call
-			 * WALInsertLockUpdateInsertingAt(CurrPos) followed by
+			 * WALInsertSlotUpdateInsertingAt(CurrPos) followed by
 			 * AdvanceXLInsertBuffer(...).  The page would be left initialized
 			 * mostly to zeros, except for the page header (always the short
 			 * variant, as this is never a segment's first page).
@@ -1435,102 +1466,152 @@ CopyXLogRecordToWAL(int write_len, bool isLogSwitch, XLogRecData *rdata,
 }
 
 /*
- * Acquire a WAL insertion lock, for inserting to WAL.
- */
-static void
-WALInsertLockAcquire(void)
-{
-	bool		immed;
-
-	/*
-	 * It doesn't matter which of the WAL insertion locks we acquire, so try
-	 * the one we used last time.  If the system isn't particularly busy, it's
-	 * a good bet that it's still available, and it's good to have some
-	 * affinity to a particular lock so that you don't unnecessarily bounce
-	 * cache lines between processes when there's no contention.
-	 *
-	 * If this is the first time through in this backend, pick a lock
-	 * (semi-)randomly.  This allows the locks to be used evenly if you have a
-	 * lot of very short connections.
-	 */
-	static int	lockToTry = -1;
-
-	if (lockToTry == -1)
-		lockToTry = MyProcNumber % NUM_XLOGINSERT_LOCKS;
-	MyLockNo = lockToTry;
-
-	/*
-	 * The insertingAt value is initially set to 0, as we don't know our
-	 * insert location yet.
-	 */
-	immed = LWLockAcquire(&WALInsertLocks[MyLockNo].l.lock, LW_EXCLUSIVE);
-	if (!immed)
-	{
-		/*
-		 * If we couldn't get the lock immediately, try another lock next
-		 * time.  On a system with more insertion locks than concurrent
-		 * inserters, this causes all the inserters to eventually migrate to a
-		 * lock that no-one else is using.  On a system with more inserters
-		 * than locks, it still helps to distribute the inserters evenly
-		 * across the locks.
-		 */
-		lockToTry = (lockToTry + 1) % NUM_XLOGINSERT_LOCKS;
-	}
-}
-
-/*
- * Acquire all WAL insertion locks, to prevent other backends from inserting
- * to WAL.
- */
-static void
-WALInsertLockAcquireExclusive(void)
-{
-	int			i;
-
-	/*
-	 * When holding all the locks, all but the last lock's insertingAt
-	 * indicator is set to 0xFFFFFFFFFFFFFFFF, which is higher than any real
-	 * XLogRecPtr value, to make sure that no-one blocks waiting on those.
-	 */
-	for (i = 0; i < NUM_XLOGINSERT_LOCKS - 1; i++)
-	{
-		LWLockAcquire(&WALInsertLocks[i].l.lock, LW_EXCLUSIVE);
-		LWLockUpdateVar(&WALInsertLocks[i].l.lock,
-						&WALInsertLocks[i].l.insertingAt,
-						PG_UINT64_MAX);
-	}
-	/* Variable value reset to 0 at release */
-	LWLockAcquire(&WALInsertLocks[i].l.lock, LW_EXCLUSIVE);
-
-	holdingAllLocks = true;
-}
-
-/*
- * Release our insertion lock (or locks, if we're holding them all).
+ * WAL insertion slots
+ * -------------------
  *
- * NB: Reset all variables to 0, so they cause LWLockWaitForVar to block the
- * next time the lock is acquired.
+ * Every process that copies a record into the WAL buffers owns one slot of
+ * WALInsertSlots for the duration of the copy.  The slot's insertingAt tells
+ * WaitXLogInsertionsToFinish() how far the owner has got.  Unlike the
+ * insertion locks these replace, a slot is never waited for by another
+ * inserter: claiming one is a single compare-and-swap on a cache line that
+ * nobody else is writing, and an inserter only ever waits for the WAL
+ * buffers or for an exclusive holder.
+ *
+ * The protocol, for an inserter:
+ *
+ *	1. Claim a free slot, setting insertingAt to a lower bound of the start
+ *	   position it is about to reserve (the current reservation head).
+ *	2. Read the exclusive flag.  If it is set, give the slot back, wait for
+ *	   the flag to clear, and start again.
+ *	3. Read RedoRecPtr and fullPageWrites, reserve, and set insertingAt to
+ *	   the reserved start position.
+ *	4. Copy, advancing insertingAt before any wait for a WAL buffer.
+ *	5. Release: insertingAt goes back to 0.
+ *
+ * The compare-and-swap in step 1 is a full barrier, so the slot is visible
+ * before the inserter reads the exclusive flag.  An exclusive holder sets
+ * the flag with a compare-and-swap and then waits for every slot to drain.
+ * Either the inserter sees the flag and backs off, or the holder sees the
+ * slot and waits for it, so while the flag is set no insertion is between
+ * its RedoRecPtr check and the end of its copy.  That is what holding all
+ * the insertion locks guaranteed before.
+ *
+ * WaitXLogInsertionsToFinish() reads the reservation head and then every
+ * slot.  Any insertion that reserved below that head published its slot
+ * before reserving, so the scan sees it, with a value no higher than the
+ * record's start.
+ */
+
+/*
+ * Claim a WAL insertion slot.  Unless we hold WAL insertion exclusively,
+ * returns only once no exclusive holder can be active until we release.
  */
 static void
-WALInsertLockRelease(void)
+WALInsertSlotClaim(void)
 {
-	if (holdingAllLocks)
-	{
-		int			i;
+	XLogCtlInsert *Insert = &XLogCtl->Insert;
+	static int	slotToTry = -1;
 
-		for (i = 0; i < NUM_XLOGINSERT_LOCKS; i++)
-			LWLockReleaseClearVar(&WALInsertLocks[i].l.lock,
-								  &WALInsertLocks[i].l.insertingAt,
-								  0);
+	Assert(MySlotNo == -1);
 
-		holdingAllLocks = false;
-	}
-	else
+	if (slotToTry == -1)
+		slotToTry = (MyProcNumber == INVALID_PROC_NUMBER ? 0 : MyProcNumber) %
+			NUM_WAL_INSERT_SLOTS;
+
+	for (;;)
 	{
-		LWLockReleaseClearVar(&WALInsertLocks[MyLockNo].l.lock,
-							  &WALInsertLocks[MyLockNo].l.insertingAt,
-							  0);
+		XLogRecPtr	lowerBound;
+		int			slotno = slotToTry;
+		int			probes = 0;
+
+		/*
+		 * Anything we reserve will start at or after the current head, so the
+		 * head is a valid lower bound for our insertingAt.  It is never 0
+		 * once WAL insertion is allowed, because position 0 maps past the
+		 * first page header.
+		 */
+		lowerBound = InsertingAtFor(XLogBytePosToRecPtr(pg_atomic_pair128_read_first(&Insert->CurrPrevPos)));
+		Assert(lowerBound != InvalidXLogRecPtr);
+
+		for (;;)
+		{
+			pg_atomic_uint64 *ia = &WALInsertSlots[slotno].s.insertingAt;
+			uint64		expected = 0;
+
+			if (pg_atomic_read_u64(ia) == 0 &&
+				pg_atomic_compare_exchange_u64(ia, &expected, lowerBound))
+				break;
+
+			/* busy: move on, and start there next time */
+			slotno = (slotno + 1) % NUM_WAL_INSERT_SLOTS;
+			slotToTry = slotno;
+			if (++probes % NUM_WAL_INSERT_SLOTS == 0)
+				pg_spin_delay();
+		}
+		MySlotNo = slotno;
+
+		if (holdingExclusive)
+			return;
+
+		/* the compare-and-swap above was a full barrier */
+		if (likely(pg_atomic_read_u32(&Insert->exclusive) == 0))
+			return;
+
+		/* someone is taking WAL insertion exclusively; back off */
+		WALInsertSlotRelease();
+		WALInsertExclusiveWait();
 	}
+}
+
+/*
+ * Wake anyone sleeping until our slot moves, if anyone asked to be woken.
+ * The caller must have issued a full barrier after its slot store.
+ */
+static inline void
+WALInsertSlotWakeup(WALInsertSlot *slot)
+{
+	if (unlikely(pg_atomic_read_u32(&slot->wakeup) != 0))
+	{
+		pg_atomic_write_u32(&slot->wakeup, 0);
+		ConditionVariableBroadcast(&XLogCtl->Insert.slotCV);
+	}
+}
+
+/*
+ * The insertingAt value to advertise for an insertion that will write at
+ * 'ptr' next.  If 'ptr' points just after a page header, advertise the start
+ * of the page instead: the page might not be initialized yet, and as the
+ * first inserter on it we must not let anyone flush its header first (see
+ * GetXLogBuffer()).
+ */
+static inline XLogRecPtr
+InsertingAtFor(XLogRecPtr ptr)
+{
+	if (ptr % XLOG_BLCKSZ == SizeOfXLogShortPHD &&
+		XLogSegmentOffset(ptr, wal_segment_size) > XLOG_BLCKSZ)
+		return ptr - SizeOfXLogShortPHD;
+	else if (ptr % XLOG_BLCKSZ == SizeOfXLogLongPHD &&
+			 XLogSegmentOffset(ptr, wal_segment_size) < XLOG_BLCKSZ)
+		return ptr - SizeOfXLogLongPHD;
+	return ptr;
+}
+
+/*
+ * Release our insertion slot.  Everything we copied into the WAL buffers is
+ * visible to anyone who sees the slot free.
+ */
+static void
+WALInsertSlotRelease(void)
+{
+	WALInsertSlot *slot;
+
+	Assert(MySlotNo >= 0);
+	slot = &WALInsertSlots[MySlotNo].s;
+	MySlotNo = -1;
+
+	/* the exchange is a full barrier on both sides */
+	pg_atomic_exchange_u64(&slot->insertingAt, 0);
+	WALInsertSlotWakeup(slot);
 }
 
 /*
@@ -1538,22 +1619,162 @@ WALInsertLockRelease(void)
  * inserting up to that point.
  */
 static void
-WALInsertLockUpdateInsertingAt(XLogRecPtr insertingAt)
+WALInsertSlotUpdateInsertingAt(XLogRecPtr insertingAt)
 {
-	if (holdingAllLocks)
+	WALInsertSlot *slot;
+
+	Assert(MySlotNo >= 0);
+	Assert(insertingAt != InvalidXLogRecPtr);
+	slot = &WALInsertSlots[MySlotNo].s;
+
+	pg_atomic_exchange_u64(&slot->insertingAt, insertingAt);
+	WALInsertSlotWakeup(slot);
+}
+
+/*
+ * Wait until slot 'slotno' is free or its owner has inserted at least up to
+ * 'upto'.  Returns the last insertingAt value seen: 0 if free, otherwise a
+ * value >= upto.
+ */
+static XLogRecPtr
+WALInsertSlotWait(int slotno, XLogRecPtr upto)
+{
+	WALInsertSlot *slot = &WALInsertSlots[slotno].s;
+	XLogRecPtr	v;
+	int			spins;
+
+	v = pg_atomic_read_u64(&slot->insertingAt);
+	if (v == 0 || v >= upto)
+		return v;
+
+	/* most insertions are a short copy: spin a little before sleeping */
+	for (spins = 0; spins < WAL_INSERT_SPINS; spins++)
 	{
-		/*
-		 * We use the last lock to mark our actual position, see comments in
-		 * WALInsertLockAcquireExclusive.
-		 */
-		LWLockUpdateVar(&WALInsertLocks[NUM_XLOGINSERT_LOCKS - 1].l.lock,
-						&WALInsertLocks[NUM_XLOGINSERT_LOCKS - 1].l.insertingAt,
-						insertingAt);
+		pg_spin_delay();
+		v = pg_atomic_read_u64(&slot->insertingAt);
+		if (v == 0 || v >= upto)
+			return v;
 	}
-	else
-		LWLockUpdateVar(&WALInsertLocks[MyLockNo].l.lock,
-						&WALInsertLocks[MyLockNo].l.insertingAt,
-						insertingAt);
+
+	if (MyProc == NULL)
+	{
+		/* no latch to sleep on; this happens only without concurrency */
+		for (;;)
+		{
+			pg_usleep(10);
+			v = pg_atomic_read_u64(&slot->insertingAt);
+			if (v == 0 || v >= upto)
+				return v;
+		}
+	}
+
+	ConditionVariablePrepareToSleep(&XLogCtl->Insert.slotCV);
+	for (;;)
+	{
+		/* ask to be woken, then check again: see WALInsertSlotWakeup */
+		pg_atomic_write_u32(&slot->wakeup, 1);
+		pg_memory_barrier();
+		v = pg_atomic_read_u64(&slot->insertingAt);
+		if (v == 0 || v >= upto)
+			break;
+		(void) ConditionVariableTimedSleep(&XLogCtl->Insert.slotCV, 10,
+										   WAIT_EVENT_WAL_INSERT_FINISH);
+	}
+	ConditionVariableCancelSleep();
+
+	return v;
+}
+
+/*
+ * Wait for the exclusive flag to clear.
+ */
+static void
+WALInsertExclusiveWait(void)
+{
+	XLogCtlInsert *Insert = &XLogCtl->Insert;
+	int			spins;
+
+	for (spins = 0; spins < WAL_INSERT_SPINS; spins++)
+	{
+		if (pg_atomic_read_u32(&Insert->exclusive) == 0)
+			return;
+		pg_spin_delay();
+	}
+
+	if (MyProc == NULL)
+	{
+		while (pg_atomic_read_u32(&Insert->exclusive) != 0)
+			pg_usleep(100);
+		return;
+	}
+
+	ConditionVariablePrepareToSleep(&Insert->exclusiveCV);
+	while (pg_atomic_read_u32(&Insert->exclusive) != 0)
+		(void) ConditionVariableTimedSleep(&Insert->exclusiveCV, 10,
+										   WAIT_EVENT_WAL_INSERT_EXCLUSIVE);
+	ConditionVariableCancelSleep();
+}
+
+/*
+ * Take WAL insertion exclusively: wait for every insertion in progress to
+ * finish, and hold off new ones until WALInsertExclusiveRelease().  This
+ * replaces acquiring all the WAL insertion locks.
+ */
+static void
+WALInsertExclusiveAcquire(void)
+{
+	XLogCtlInsert *Insert = &XLogCtl->Insert;
+	int			i;
+
+	Assert(!holdingExclusive);
+	Assert(MySlotNo == -1);
+
+	/*
+	 * Nothing releases the flag on error, so an error while we hold it would
+	 * stop all WAL insertion.  The code between acquire and release only
+	 * assigns a few fields, but make any error there a PANIC rather than a
+	 * hang.
+	 */
+	START_CRIT_SECTION();
+
+	for (;;)
+	{
+		uint32		expected = 0;
+
+		if (pg_atomic_compare_exchange_u32(&Insert->exclusive, &expected, 1))
+			break;
+		WALInsertExclusiveWait();
+	}
+	holdingExclusive = true;
+
+	/* the compare-and-swap was a full barrier; now drain every slot */
+	for (i = 0; i < NUM_WAL_INSERT_SLOTS; i++)
+	{
+		while (WALInsertSlotWait(i, PG_UINT64_MAX) != 0)
+			;
+	}
+
+	/* make what the drained inserters wrote visible to us */
+	pg_memory_barrier();
+}
+
+/*
+ * Release exclusive WAL insertion.
+ */
+static void
+WALInsertExclusiveRelease(void)
+{
+	XLogCtlInsert *Insert = &XLogCtl->Insert;
+
+	Assert(holdingExclusive);
+	Assert(MySlotNo == -1);
+	holdingExclusive = false;
+
+	/* full barrier: our changes to RedoRecPtr etc. are visible first */
+	pg_atomic_exchange_u32(&Insert->exclusive, 0);
+	ConditionVariableBroadcast(&Insert->exclusiveCV);
+
+	END_CRIT_SECTION();
 }
 
 /*
@@ -1592,8 +1813,15 @@ WaitXLogInsertionsToFinish(XLogRecPtr upto)
 		return inserted;
 
 	/* Read the current insert position */
-	bytepos = GetInsertCurrBytePos(Insert);
+	bytepos = pg_atomic_pair128_read_first(&Insert->CurrPrevPos);
 	reservedUpto = XLogBytePosToEndRecPtr(bytepos);
+
+	/*
+	 * Every insertion that reserved below bytepos published its slot before
+	 * reserving.  Order our slot reads after the read of the head, so we
+	 * cannot miss one.
+	 */
+	pg_memory_barrier();
 
 	/*
 	 * No-one should request to flush a piece of WAL that hasn't even been
@@ -1612,62 +1840,27 @@ WaitXLogInsertionsToFinish(XLogRecPtr upto)
 	}
 
 	/*
-	 * Loop through all the locks, sleeping on any in-progress insert older
+	 * Loop through all the slots, waiting on any in-progress insert older
 	 * than 'upto'.
 	 *
 	 * finishedUpto is our return value, indicating the point upto which all
 	 * the WAL insertions have been finished. Initialize it to the head of
-	 * reserved WAL, and as we iterate through the insertion locks, back it
-	 * out for any insertion that's still in progress.
+	 * reserved WAL, and as we iterate through the slots, back it out for any
+	 * insertion that's still in progress.  A slot claimed after we read the
+	 * head belongs to an insertion that will start beyond it, which may only
+	 * lower finishedUpto needlessly, never wrongly.
 	 */
 	finishedUpto = reservedUpto;
-	for (i = 0; i < NUM_XLOGINSERT_LOCKS; i++)
+	for (i = 0; i < NUM_WAL_INSERT_SLOTS; i++)
 	{
-		XLogRecPtr	insertingat = InvalidXLogRecPtr;
+		XLogRecPtr	insertingat = WALInsertSlotWait(i, upto);
 
-		do
-		{
-			/*
-			 * See if this insertion is in progress.  LWLockWaitForVar will
-			 * wait for the lock to be released, or for the 'value' to be set
-			 * by a LWLockUpdateVar call.  When a lock is initially acquired,
-			 * its value is 0 (InvalidXLogRecPtr), which means that we don't
-			 * know where it's inserting yet.  We will have to wait for it. If
-			 * it's a small insertion, the record will most likely fit on the
-			 * same page and the inserter will release the lock without ever
-			 * calling LWLockUpdateVar.  But if it has to sleep, it will
-			 * advertise the insertion point with LWLockUpdateVar before
-			 * sleeping.
-			 *
-			 * In this loop we are only waiting for insertions that started
-			 * before WaitXLogInsertionsToFinish was called.  The lack of
-			 * memory barriers in the loop means that we might see locks as
-			 * "unused" that have since become used.  This is fine because
-			 * they only can be used for later insertions that we would not
-			 * want to wait on anyway.  Not taking a lock to acquire the
-			 * current insertingAt value means that we might see older
-			 * insertingAt values.  This is also fine, because if we read a
-			 * value too old, we will add ourselves to the wait queue, which
-			 * contains atomic operations.
-			 */
-			if (LWLockWaitForVar(&WALInsertLocks[i].l.lock,
-								 &WALInsertLocks[i].l.insertingAt,
-								 insertingat, &insertingat))
-			{
-				/* the lock was free, so no insertion in progress */
-				insertingat = InvalidXLogRecPtr;
-				break;
-			}
-
-			/*
-			 * This insertion is still in progress. Have to wait, unless the
-			 * inserter has proceeded past 'upto'.
-			 */
-		} while (insertingat < upto);
-
-		if (XLogRecPtrIsValid(insertingat) && insertingat < finishedUpto)
+		if (insertingat != InvalidXLogRecPtr && insertingat < finishedUpto)
 			finishedUpto = insertingat;
 	}
+
+	/* the WAL data behind the slots we saw finish is visible from here on */
+	pg_memory_barrier();
 
 	/*
 	 * Advance the limit we know to have been inserted and return the freshest
@@ -1689,7 +1882,7 @@ WaitXLogInsertionsToFinish(XLogRecPtr upto)
  *
  * The caller must ensure that the page containing the requested location
  * isn't evicted yet, and won't be evicted. The way to ensure that is to
- * hold onto a WAL insertion lock with the insertingAt position set to
+ * hold onto a WAL insertion slot with the insertingAt position set to
  * something <= ptr. GetXLogBuffer() will update insertingAt if it needs
  * to evict an old page from the buffer. (This means that once you call
  * GetXLogBuffer() with a given 'ptr', you must not access anything before
@@ -1758,16 +1951,9 @@ GetXLogBuffer(XLogRecPtr ptr, TimeLineID tli)
 		 * sure that it's initialized, before we let insertingAt to move past
 		 * the page header.
 		 */
-		if (ptr % XLOG_BLCKSZ == SizeOfXLogShortPHD &&
-			XLogSegmentOffset(ptr, wal_segment_size) > XLOG_BLCKSZ)
-			initializedUpto = ptr - SizeOfXLogShortPHD;
-		else if (ptr % XLOG_BLCKSZ == SizeOfXLogLongPHD &&
-				 XLogSegmentOffset(ptr, wal_segment_size) < XLOG_BLCKSZ)
-			initializedUpto = ptr - SizeOfXLogLongPHD;
-		else
-			initializedUpto = ptr;
+		initializedUpto = InsertingAtFor(ptr);
 
-		WALInsertLockUpdateInsertingAt(initializedUpto);
+		WALInsertSlotUpdateInsertingAt(initializedUpto);
 
 		AdvanceXLInsertBuffer(ptr, tli, false);
 		endptr = pg_atomic_read_u64(&XLogCtl->xlblocks[idx]);
@@ -5050,8 +5236,8 @@ XLOGShmemRequest(void *arg)
 	/* XLogCtl */
 	size = sizeof(XLogCtlData);
 
-	/* WAL insertion locks, plus alignment */
-	size = add_size(size, mul_size(sizeof(WALInsertLockPadded), NUM_XLOGINSERT_LOCKS + 1));
+	/* WAL insertion slots, plus alignment */
+	size = add_size(size, mul_size(sizeof(WALInsertSlotPadded), NUM_WAL_INSERT_SLOTS + 1));
 	/* xlblocks array */
 	size = add_size(size, mul_size(sizeof(pg_atomic_uint64), XLOGbuffers));
 	/* extra alignment padding for XLOG I/O buffers */
@@ -5106,19 +5292,22 @@ XLOGShmemInit(void *arg)
 		pg_atomic_init_u64(&XLogCtl->xlblocks[i], InvalidXLogRecPtr);
 	}
 
-	/* WAL insertion locks. Ensure they're aligned to the full padded size */
-	allocptr += sizeof(WALInsertLockPadded) -
-		((uintptr_t) allocptr) % sizeof(WALInsertLockPadded);
-	WALInsertLocks = XLogCtl->Insert.WALInsertLocks =
-		(WALInsertLockPadded *) allocptr;
-	allocptr += sizeof(WALInsertLockPadded) * NUM_XLOGINSERT_LOCKS;
+	/* WAL insertion slots. Ensure they're aligned to the full padded size */
+	allocptr += sizeof(WALInsertSlotPadded) -
+		((uintptr_t) allocptr) % sizeof(WALInsertSlotPadded);
+	WALInsertSlots = XLogCtl->Insert.WALInsertSlots =
+		(WALInsertSlotPadded *) allocptr;
+	allocptr += sizeof(WALInsertSlotPadded) * NUM_WAL_INSERT_SLOTS;
 
-	for (i = 0; i < NUM_XLOGINSERT_LOCKS; i++)
+	for (i = 0; i < NUM_WAL_INSERT_SLOTS; i++)
 	{
-		LWLockInitialize(&WALInsertLocks[i].l.lock, LWTRANCHE_WAL_INSERT);
-		pg_atomic_init_u64(&WALInsertLocks[i].l.insertingAt, InvalidXLogRecPtr);
-		WALInsertLocks[i].l.lastImportantAt = InvalidXLogRecPtr;
+		pg_atomic_init_u64(&WALInsertSlots[i].s.insertingAt, InvalidXLogRecPtr);
+		pg_atomic_init_u64(&WALInsertSlots[i].s.lastImportantAt, InvalidXLogRecPtr);
+		pg_atomic_init_u32(&WALInsertSlots[i].s.wakeup, 0);
 	}
+	pg_atomic_init_u32(&XLogCtl->Insert.exclusive, 0);
+	ConditionVariableInit(&XLogCtl->Insert.slotCV);
+	ConditionVariableInit(&XLogCtl->Insert.exclusiveCV);
 
 	/*
 	 * Align the start of the page buffers to a full xlog block size boundary.
@@ -5147,12 +5336,12 @@ XLOGShmemInit(void *arg)
 }
 
 /*
- * XLOGShmemAttach - re-establish WALInsertLocks pointer after attaching.
+ * XLOGShmemAttach - re-establish WALInsertSlots pointer after attaching.
  */
 static void
 XLOGShmemAttach(void *arg)
 {
-	WALInsertLocks = XLogCtl->Insert.WALInsertLocks;
+	WALInsertSlots = XLogCtl->Insert.WALInsertSlots;
 }
 
 /*
@@ -6757,7 +6946,7 @@ GetWALInsertionTimeLineIfSet(void)
  * important.
  *
  * The LSN is determined by computing the maximum of
- * WALInsertLocks[i].lastImportantAt.
+ * WALInsertSlots[i].lastImportantAt.
  */
 XLogRecPtr
 GetLastImportantRecPtr(void)
@@ -6765,18 +6954,12 @@ GetLastImportantRecPtr(void)
 	XLogRecPtr	res = InvalidXLogRecPtr;
 	int			i;
 
-	for (i = 0; i < NUM_XLOGINSERT_LOCKS; i++)
+	for (i = 0; i < NUM_WAL_INSERT_SLOTS; i++)
 	{
 		XLogRecPtr	last_important;
 
-		/*
-		 * Need to take a lock to prevent torn reads of the LSN, which are
-		 * possible on some of the supported platforms. WAL insert locks only
-		 * support exclusive mode, so we have to use that.
-		 */
-		LWLockAcquire(&WALInsertLocks[i].l.lock, LW_EXCLUSIVE);
-		last_important = WALInsertLocks[i].l.lastImportantAt;
-		LWLockRelease(&WALInsertLocks[i].l.lock);
+		/* an atomic read, so no torn values */
+		last_important = pg_atomic_read_u64(&WALInsertSlots[i].s.lastImportantAt);
 
 		if (res < last_important)
 			res = last_important;
@@ -7219,7 +7402,7 @@ CreateCheckPoint(int flags)
 	/*
 	 * We must block concurrent insertions while examining insert state.
 	 */
-	WALInsertLockAcquireExclusive();
+	WALInsertExclusiveAcquire();
 
 	checkPoint.fullPageWrites = Insert->fullPageWrites;
 	checkPoint.wal_level = wal_level;
@@ -7246,7 +7429,7 @@ CreateCheckPoint(int flags)
 
 		/*
 		 * Here we update the shared RedoRecPtr for future XLogInsert calls;
-		 * this must be done while holding all the insertion locks.
+		 * this must be done while holding WAL insertion exclusively.
 		 *
 		 * Note: if we fail to complete the checkpoint, RedoRecPtr will be
 		 * left pointing past where it really needs to point.  This is okay;
@@ -7260,10 +7443,10 @@ CreateCheckPoint(int flags)
 	}
 
 	/*
-	 * Now we can release the WAL insertion locks, allowing other xacts to
+	 * Now we can release exclusive WAL insertion, allowing other xacts to
 	 * proceed while we are flushing disk buffers.
 	 */
-	WALInsertLockRelease();
+	WALInsertExclusiveRelease();
 
 	/*
 	 * If this is an online checkpoint, we have not yet determined the redo
@@ -7278,9 +7461,9 @@ CreateCheckPoint(int flags)
 	{
 		xl_checkpoint_redo redo_rec;
 
-		WALInsertLockAcquire();
+		WALInsertSlotClaim();
 		redo_rec.wal_level = wal_level;
-		WALInsertLockRelease();
+		WALInsertSlotRelease();
 
 		/* Include WAL level in record for WAL summarizer's benefit. */
 		XLogBeginInsert();
@@ -7612,10 +7795,10 @@ CreateEndOfRecoveryRecord(void)
 	xlrec.end_time = GetCurrentTimestamp();
 	xlrec.wal_level = wal_level;
 
-	WALInsertLockAcquireExclusive();
+	WALInsertExclusiveAcquire();
 	xlrec.ThisTimeLineID = XLogCtl->InsertTimeLineID;
 	xlrec.PrevTimeLineID = XLogCtl->PrevTimeLineID;
-	WALInsertLockRelease();
+	WALInsertExclusiveRelease();
 
 	START_CRIT_SECTION();
 
@@ -7697,13 +7880,13 @@ CreateOverwriteContrecordRecord(XLogRecPtr aborted_lsn, XLogRecPtr pagePtr,
 	 * Initialize the XLOG page header (by GetXLogBuffer), and set the
 	 * XLP_FIRST_IS_OVERWRITE_CONTRECORD flag.
 	 *
-	 * No other backend is allowed to write WAL yet, so acquiring the WAL
-	 * insertion lock is just pro forma.
+	 * No other backend is allowed to write WAL yet, so claiming a WAL
+	 * insertion slot is just pro forma.
 	 */
-	WALInsertLockAcquire();
+	WALInsertSlotClaim();
 	pagehdr = (XLogPageHeader) GetXLogBuffer(pagePtr, newTLI);
 	pagehdr->xlp_info |= XLP_FIRST_IS_OVERWRITE_CONTRECORD;
-	WALInsertLockRelease();
+	WALInsertSlotRelease();
 
 	/*
 	 * Insert the XLOG_OVERWRITE_CONTRECORD record as the first record on the
@@ -7890,9 +8073,9 @@ CreateRestartPoint(int flags)
 	 * during recovery this is just pro forma, because no WAL insertions are
 	 * happening.
 	 */
-	WALInsertLockAcquireExclusive();
+	WALInsertExclusiveAcquire();
 	RedoRecPtr = XLogCtl->Insert.RedoRecPtr = lastCheckPoint.redo;
-	WALInsertLockRelease();
+	WALInsertExclusiveRelease();
 
 	/* Also update the info_lck-protected copy */
 	SpinLockAcquire(&XLogCtl->info_lck);
@@ -8451,9 +8634,9 @@ UpdateFullPageWrites(void)
 	 */
 	if (fullPageWrites)
 	{
-		WALInsertLockAcquireExclusive();
+		WALInsertExclusiveAcquire();
 		Insert->fullPageWrites = true;
-		WALInsertLockRelease();
+		WALInsertExclusiveRelease();
 	}
 
 	/*
@@ -8470,9 +8653,9 @@ UpdateFullPageWrites(void)
 
 	if (!fullPageWrites)
 	{
-		WALInsertLockAcquireExclusive();
+		WALInsertExclusiveAcquire();
 		Insert->fullPageWrites = false;
-		WALInsertLockRelease();
+		WALInsertExclusiveRelease();
 	}
 	END_CRIT_SECTION();
 }
@@ -9118,13 +9301,13 @@ do_pg_backup_start(const char *backupidstr, bool fast, List **tablespaces,
 	 * Note that forcing full-page writes has no effect during an online
 	 * backup from the standby.
 	 *
-	 * We must hold all the insertion locks to change the value of
+	 * We must hold WAL insertion exclusively to change the value of
 	 * runningBackups, to ensure adequate interlocking against
 	 * XLogInsertRecord().
 	 */
-	WALInsertLockAcquireExclusive();
+	WALInsertExclusiveAcquire();
 	XLogCtl->Insert.runningBackups++;
-	WALInsertLockRelease();
+	WALInsertExclusiveRelease();
 
 	/*
 	 * Ensure we decrement runningBackups if we fail below. NB -- for this to
@@ -9239,13 +9422,13 @@ do_pg_backup_start(const char *backupidstr, bool fast, List **tablespaces,
 			 * taking a checkpoint right after another is not that expensive
 			 * either because only few buffers have been dirtied yet.
 			 */
-			WALInsertLockAcquireExclusive();
+			WALInsertExclusiveAcquire();
 			if (XLogCtl->Insert.lastBackupStart < state->startpoint)
 			{
 				XLogCtl->Insert.lastBackupStart = state->startpoint;
 				gotUniqueStartpoint = true;
 			}
-			WALInsertLockRelease();
+			WALInsertExclusiveRelease();
 		} while (!gotUniqueStartpoint);
 
 		/*
@@ -9430,7 +9613,7 @@ do_pg_backup_stop(BackupState *state, bool waitforarchive)
 	 * otherwise they can be updated inconsistently, which might cause
 	 * do_pg_abort_backup() to fail.
 	 */
-	WALInsertLockAcquireExclusive();
+	WALInsertExclusiveAcquire();
 
 	/*
 	 * It is expected that each do_pg_backup_start() call is matched by
@@ -9442,7 +9625,7 @@ do_pg_backup_stop(BackupState *state, bool waitforarchive)
 	/*
 	 * Clean up session-level lock.
 	 *
-	 * You might think that WALInsertLockRelease() can be called before
+	 * You might think that WALInsertExclusiveRelease() can be called before
 	 * cleaning up session-level lock because session-level lock doesn't need
 	 * to be protected with WAL insertion lock. But since
 	 * CHECK_FOR_INTERRUPTS() can occur in it, session-level lock must be
@@ -9450,7 +9633,7 @@ do_pg_backup_stop(BackupState *state, bool waitforarchive)
 	 */
 	sessionBackupState = SESSION_BACKUP_NONE;
 
-	WALInsertLockRelease();
+	WALInsertExclusiveRelease();
 
 	/*
 	 * If we are taking an online backup from the standby, we confirm that the
@@ -9680,12 +9863,12 @@ do_pg_abort_backup(int code, Datum arg)
 
 	if (during_backup_start || sessionBackupState != SESSION_BACKUP_NONE)
 	{
-		WALInsertLockAcquireExclusive();
+		WALInsertExclusiveAcquire();
 		Assert(XLogCtl->Insert.runningBackups > 0);
 		XLogCtl->Insert.runningBackups--;
 
 		sessionBackupState = SESSION_BACKUP_NONE;
-		WALInsertLockRelease();
+		WALInsertExclusiveRelease();
 
 		if (!during_backup_start)
 			ereport(WARNING,
