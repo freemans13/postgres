@@ -2,9 +2,9 @@
 
 This branch, `stu/wal-no-insert-lock`, is an experimental fork of PostgreSQL 19. Its goal is a write path that stops queueing on locks and keeps the disk and CPU busy instead, at about 3x stock throughput, with durability unchanged.
 
-**Where it stands.** On a shared test machine, the fork writes WAL 2.7 to 3.1 times as fast as stock Postgres 19 on bulk inserts, and about twice as fast on small commits. In both cases it keeps the disk at its measured bandwidth limit, with every commit synced to disk before it returns, as in stock. With the log on a RAM disk, where the disk cannot be the limit, it peaks at 17.1 million log records a second against stock's 6.2 million, 2.8x.
+**Where it stands.** On a shared test machine with 256 clients, the fork writes WAL 2.7 to 3.1 times as fast as stock Postgres 19 on bulk inserts, and about twice as fast on small commits. In both cases it keeps the disk at its measured bandwidth limit. With fewer clients, small commits do not fill the disk. Commits are synced to disk before they return, exactly as in stock. With the log on a RAM disk, where the disk cannot be the limit, it peaks at 17.1 million log records a second against stock's 6.2 million, 2.8x.
 
-WAL, the write-ahead log, is the journal every change is written to before the data files. After a crash, Postgres replays it to recover. A commit is durable once its WAL record is on disk.
+WAL, the write-ahead log, is the journal every change is written to before the data files. After a crash, Postgres replays it to recover. With the default `synchronous_commit = on` and `fsync = on`, a commit returns only once its WAL record is on disk.
 
 ## Why
 
@@ -23,7 +23,7 @@ The fork changes each step, in four stages.
 
 **Stage 2: no insertion locks.** The 8 locks also told the log writer how far each in-progress copy had got, so it never wrote a page still being filled. The fork replaces them with 256 insertion slots. Each slot publishes how far its backend's copy has got, and nobody has to take a lock to read it. Every other job the locks did is kept: checkpoints, `full_page_writes` changes and log-segment switches still briefly hold back all new insertions. Also, when the WAL buffers are full, a backend now writes out every finished page, not only the one it needs.
 
-**Flush side: a pipelined flush.** Writing WAL to the kernel and syncing it to disk now happen under separate locks. Backends keep writing new WAL while one backend waits on fsync. A commit still returns only after an fsync that covers its own record.
+**Flush side: a pipelined flush.** Writing WAL to the kernel and syncing it to disk now happen under separate locks. Backends keep writing new WAL while one backend waits on fsync. With `synchronous_commit` and `fsync` on, a commit still returns only after an fsync that covers its own record.
 
 **Stage 3: reserve in groups.** With many backends, the single CAS on the log's end becomes the wall. It tops out near 12 million a second on the test machine, because the cache line holding it has to move between cores for every swap. So backends that arrive at the same moment form a group, and one of them reserves for all of them.
 
@@ -71,7 +71,7 @@ Nothing about what is logged, or when it is flushed, has changed:
 
 What was tested:
 - **Crash loops:** 25 cycles per build. Each cycle kills the server with `kill -9` under load, then recovers it. After each cycle, `pg_waldump` reads every record to the end, `amcheck` (Postgres's index and heap consistency checker) finds no fault, and every commit acknowledged to a client is present.
-- **Cross-build crash loops:** the same, with each crash recovered by the other build, stock or fork, in both directions.
+- **Cross-build crash loops:** 20 cycles in each direction, one starting from a cluster stock created and one from a cluster the fork created. Each crash under load on one build is recovered by the other, alternating, with the same checks after every recovery.
 - **Replication and restore:** a streaming replica replays to identical data. A point-in-time restore from a base backup stops at a named point with exactly the data the primary had there.
 - **The full regression and TAP test suite**, in three configurations: defaults, every small record grouped, and grouping off.
 - **A new test**, `src/test/recovery/t/063_wal_grouped_reservation.pl`. It pauses backends with injection points in each narrow window of the group protocol.
