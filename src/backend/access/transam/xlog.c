@@ -165,6 +165,9 @@ int			wal_segment_size = DEFAULT_XLOG_SEG_SIZE;
 /* how many times a waiter re-reads a slot before it sleeps */
 #define WAL_INSERT_SPINS		200
 
+/* most pauses a backend waits after a failed WAL space reservation */
+#define WAL_RESERVE_MAX_BACKOFF	256
+
 /*
  * Max distance from last checkpoint, before triggering a new xlog-based
  * checkpoint.
@@ -1232,6 +1235,7 @@ ReserveXLogInsertLocation(int size, XLogRecPtr *StartPos, XLogRecPtr *EndPos,
 	uint64		prevbytepos;
 	pg_pair128		pos;
 	pg_pair128		newpos;
+	int			backoff = 1;
 
 	size = MAXALIGN(size);
 
@@ -1260,6 +1264,21 @@ ReserveXLogInsertLocation(int size, XLogRecPtr *StartPos, XLogRecPtr *EndPos,
 		if (pg_atomic_pair128_perform_compare_exchange(&Insert->CurrPrevPos,
 													   &pos, newpos))
 			break;
+
+		/*
+		 * Another backend reserved first.  With many backends reserving at
+		 * once, retrying straight away makes nearly every attempt fail and
+		 * keeps the cache line bouncing between cores, so wait a little,
+		 * for a randomised time that doubles with each failure.
+		 */
+		{
+			int			spins = backoff + (MyProcNumber & (backoff - 1));
+
+			while (spins-- > 0)
+				pg_spin_delay();
+			if (backoff < WAL_RESERVE_MAX_BACKOFF)
+				backoff <<= 1;
+		}
 	}
 
 	*StartPos = XLogBytePosToRecPtr(startbytepos);
