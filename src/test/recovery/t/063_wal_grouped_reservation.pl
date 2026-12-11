@@ -30,6 +30,7 @@ $node->append_conf(
 wal_grouped_reservation = on
 wal_group_join_slots = 1
 autovacuum = off
+checkpoint_timeout = 1h
 ]);
 $node->start;
 
@@ -52,22 +53,44 @@ my $all_rows = q(SELECT (SELECT count(*) FROM t_leader) + (SELECT count(*) FROM 
 my $start_lsn =
   $node->safe_psql('postgres', 'SELECT pg_current_wal_insert_lsn()');
 
+# While a group's leader is paused, any backend that writes WAL joins its
+# group and waits too.  That includes a new connection setting hint bits on
+# catalog pages.  So vacuum first, open every session before any pause, and
+# poll and wake only from one monitor session whose queries have run once.
+$node->safe_psql('postgres', 'VACUUM');
+my $monitor = $node->background_psql('postgres');
+$monitor->query_safe(
+	q(SELECT wait_event, state FROM pg_stat_activity WHERE pid = pg_backend_pid()));
+$monitor->query_safe(q(SELECT 'injection_points_wakeup'::regproc));
+
 # Wait until the given backend waits on the given injection point.
 sub wait_for_point
 {
 	my ($pid, $point) = @_;
-	$node->poll_query_until('postgres',
-		"SELECT wait_event = '$point' FROM pg_stat_activity WHERE pid = $pid")
-	  or die "backend $pid did not reach $point";
+	foreach my $i (0 .. 10 * $PostgreSQL::Test::Utils::timeout_default)
+	{
+		return
+		  if $monitor->query_safe(
+			"SELECT wait_event = '$point' FROM pg_stat_activity WHERE pid = $pid"
+		  ) eq 't';
+		usleep(100_000);
+	}
+	die "backend $pid did not reach $point";
 }
 
 # True if the given backend is still running a statement.
 sub still_active
 {
 	my ($pid) = @_;
-	return $node->safe_psql('postgres',
+	return $monitor->query_safe(
 		"SELECT state = 'active' FROM pg_stat_activity WHERE pid = $pid") eq
 	  't';
+}
+
+sub wakeup
+{
+	my ($point) = @_;
+	$monitor->query_safe("SELECT injection_points_wakeup('$point')");
 }
 
 ########
@@ -76,6 +99,8 @@ sub still_active
 ########
 my $leader = $node->background_psql('postgres');
 my $member = $node->background_psql('postgres');
+my $third = $node->background_psql('postgres');
+$third->query_safe(q(SELECT count(*) FROM t_third));
 my $leader_pid = $leader->query_safe('SELECT pg_backend_pid()');
 my $member_pid = $member->query_safe('SELECT pg_backend_pid()');
 
@@ -103,7 +128,6 @@ INSERT INTO t_member VALUES (2, 'member');
 wait_for_point($member_pid, 'wal-group-member-before-entry');
 
 # A third backend joins as member 2 and publishes its entry at once.
-my $third = $node->background_psql('postgres');
 $third->query_until(
 	qr/started/, q(\echo started
 INSERT INTO t_third VALUES (3, 'third');
@@ -111,15 +135,13 @@ INSERT INTO t_third VALUES (3, 'third');
 
 # Let the leader close the group.  It has entry 2 but not entry 1, so it
 # must keep waiting, and so must everyone in the group.
-$node->safe_psql('postgres',
-	"SELECT injection_points_wakeup('wal-group-leader-before-close')");
+wakeup('wal-group-leader-before-close');
 usleep(500_000);
 ok(still_active($leader_pid),
 	'leader waits for the entry of a member that has joined but not published');
 
 # Now let the member publish.  The whole group completes.
-$node->safe_psql('postgres',
-	"SELECT injection_points_wakeup('wal-group-member-before-entry')");
+wakeup('wal-group-member-before-entry');
 $leader->quit;
 $member->quit;
 $third->quit;
@@ -133,6 +155,9 @@ pass('a group with a late entry completes');
 ########
 $leader = $node->background_psql('postgres');
 $leader_pid = $leader->query_safe('SELECT pg_backend_pid()');
+my $late = $node->background_psql('postgres');
+my $late_pid = $late->query_safe('SELECT pg_backend_pid()');
+$late->query_safe(q(SELECT count(*) FROM t_late));
 $leader->query_safe(
 	q(SELECT injection_points_set_local();
 	  SELECT injection_points_attach('wal-group-leader-after-close', 'wait');
@@ -143,8 +168,6 @@ INSERT INTO t_closed VALUES (10, 'closed-leader');
 ));
 wait_for_point($leader_pid, 'wal-group-leader-after-close');
 
-my $late = $node->background_psql('postgres');
-my $late_pid = $late->query_safe('SELECT pg_backend_pid()');
 $late->query_until(
 	qr/started/, q(\echo started
 INSERT INTO t_late VALUES (11, 'late');
@@ -153,8 +176,7 @@ usleep(500_000);
 ok(still_active($late_pid),
 	'an inserter does not join a group whose slot is closed');
 
-$node->safe_psql('postgres',
-	"SELECT injection_points_wakeup('wal-group-leader-after-close')");
+wakeup('wal-group-leader-after-close');
 $leader->quit;
 $late->quit;
 $node->poll_query_until('postgres', "SELECT ($all_rows) = 5")
@@ -208,6 +230,8 @@ is( $node->safe_psql(
 		   WHERE a.amname = 'btree' AND c.relpersistence = 'p') s)) > 0,
 	1,
 	'amcheck passes on every btree index');
+
+$monitor->quit;
 
 # And after a crash, recovery replays it all.
 $node->stop('immediate');
