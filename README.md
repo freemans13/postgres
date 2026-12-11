@@ -2,7 +2,7 @@
 
 This branch, `stu/wal-no-insert-lock`, is an experimental fork of PostgreSQL 19. Its goal is a write path that stops queueing on locks and keeps the disk and CPU busy instead, at about 3x stock throughput, with durability unchanged.
 
-**Where it stands.** On a shared test machine with 256 clients, the fork writes WAL 2.7 to 3.1 times as fast as stock Postgres 19 on bulk inserts, and about twice as fast on small commits. In both cases it keeps the disk at its measured bandwidth limit. With fewer clients, small commits do not fill the disk. Commits are synced to disk before they return, exactly as in stock. With the log on a RAM disk, where the disk cannot be the limit, it peaks at 17.1 million log records a second against stock's 6.2 million, 2.8x.
+**Where it stands.** On a shared test machine with 256 clients, the fork writes WAL 2.7 to 3.1 times as fast as stock Postgres 19 on bulk inserts, and about twice as fast on small commits. In both cases it keeps the disk at its measured bandwidth limit. With fewer clients, small commits do not fill the disk. With `synchronous_commit` and `fsync` on, as in these tests, commits are synced to disk before they return, exactly as in stock. With the log on a RAM disk, where the disk cannot be the limit, it peaks at 17.1 million log records a second against stock's 6.2 million, 2.8x.
 
 WAL, the write-ahead log, is the journal every change is written to before the data files. After a crash, Postgres replays it to recover. With the default `synchronous_commit = on` and `fsync = on`, a commit returns only once its WAL record is on disk.
 
