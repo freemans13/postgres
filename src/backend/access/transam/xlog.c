@@ -754,14 +754,14 @@ static void XLogSyncIfBehind(TimeLineID tli);
 /*
  * With pipelined flushing, writing WAL to the kernel (under WALWriteLock) and
  * making it durable (under WALFlushLock) are separate steps, so backends can
- * keep writing while another backend waits in fdatasync.  It applies only to
- * the sync methods that sync after writing; with open_sync and open_datasync
- * every write is already durable when it returns.
+ * keep writing while another backend waits in fdatasync.
+ *
+ * The choice must be the same in every process at every moment, because the
+ * two protocols disagree about which segments may still be unsynced.  So it
+ * depends only on wal_pipelined_flush, which needs a restart, and not on
+ * wal_sync_method, which a reload can change in one process before another.
  */
-#define XLogPipelinedFlush() \
-	(wal_pipelined_flush && \
-	 wal_sync_method != WAL_SYNC_METHOD_OPEN && \
-	 wal_sync_method != WAL_SYNC_METHOD_OPEN_DSYNC)
+#define XLogPipelinedFlush() (wal_pipelined_flush)
 
 /* the flusher's own handle on the segment it last synced */
 static int	syncLogFile = -1;
@@ -3120,7 +3120,28 @@ XLogSyncWritten(TimeLineID tli)
 			fd = syncLogFile;
 		}
 
-		issue_xlog_fsync(fd, segno, tli);
+		/*
+		 * With open_sync and open_datasync each write is durable when it
+		 * returns, but WAL in this range may have been written before a
+		 * reload switched to one of them, so sync it anyway.
+		 */
+		if (wal_sync_method == WAL_SYNC_METHOD_OPEN ||
+			wal_sync_method == WAL_SYNC_METHOD_OPEN_DSYNC)
+		{
+			if (enableFsync && pg_fdatasync(fd) != 0)
+			{
+				char		xlogfname[MAXFNAMELEN];
+				int			save_errno = errno;
+
+				XLogFileName(xlogfname, tli, segno, wal_segment_size);
+				errno = save_errno;
+				ereport(PANIC,
+						(errcode_for_file_access(),
+						 errmsg("could not fdatasync file \"%s\": %m", xlogfname)));
+			}
+		}
+		else
+			issue_xlog_fsync(fd, segno, tli);
 
 		/* a segment that is complete and now synced can be archived */
 		if (XLogArchivingActive() &&
