@@ -14,6 +14,11 @@ use PostgreSQL::Test::Utils;
 use Test::More;
 use Time::HiRes qw(usleep);
 
+# The injection points run inside the critical section that every WAL
+# insertion is in, where nothing may be loaded or allocated.  So each
+# session that waits on one loads it into its cache first, with
+# injection_points_load().
+
 plan skip_all => 'Injection points not supported by this build'
   unless $ENV{enable_injection_points} eq 'yes';
 
@@ -69,10 +74,12 @@ my $member_pid = $member->query_safe('SELECT pg_backend_pid()');
 
 $leader->query_safe(
 	q(SELECT injection_points_set_local();
-	  SELECT injection_points_attach('wal-group-leader-before-close', 'wait')));
+	  SELECT injection_points_attach('wal-group-leader-before-close', 'wait');
+	  SELECT injection_points_load('wal-group-leader-before-close')));
 $member->query_safe(
 	q(SELECT injection_points_set_local();
-	  SELECT injection_points_attach('wal-group-member-before-entry', 'wait')));
+	  SELECT injection_points_attach('wal-group-member-before-entry', 'wait');
+	  SELECT injection_points_load('wal-group-member-before-entry')));
 
 # The leader joins an empty group and stops before closing it.
 $leader->query_until(
@@ -121,7 +128,8 @@ $leader = $node->background_psql('postgres');
 $leader_pid = $leader->query_safe('SELECT pg_backend_pid()');
 $leader->query_safe(
 	q(SELECT injection_points_set_local();
-	  SELECT injection_points_attach('wal-group-leader-after-close', 'wait')));
+	  SELECT injection_points_attach('wal-group-leader-after-close', 'wait');
+	  SELECT injection_points_load('wal-group-leader-after-close')));
 $leader->query_until(
 	qr/started/, q(\echo started
 INSERT INTO t VALUES (10, 'closed-leader');

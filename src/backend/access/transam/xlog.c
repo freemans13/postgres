@@ -964,18 +964,6 @@ XLogInsertRecord(XLogRecData *rdata,
 	 *
 	 *----------
 	 */
-	/*
-	 * Injection points in the grouped reservation run inside the critical
-	 * section, so load them here.  (No-ops unless built with injection
-	 * points.)
-	 */
-	if (wal_grouped_reservation && class == WALINSERT_NORMAL)
-	{
-		INJECTION_POINT_LOAD("wal-group-member-before-entry");
-		INJECTION_POINT_LOAD("wal-group-leader-before-close");
-		INJECTION_POINT_LOAD("wal-group-leader-after-close");
-	}
-
 	START_CRIT_SECTION();
 
 	if (likely(class == WALINSERT_NORMAL))
@@ -1455,6 +1443,11 @@ ReserveXLogInsertLocationGrouped(int size, XLogRecPtr *StartPos,
 	{
 		int			spins;
 
+		/*
+		 * Callers insert WAL inside their own critical sections, so these
+		 * injection points run only from the cache: a test loads them first
+		 * with injection_points_load().
+		 */
 		INJECTION_POINT_CACHED("wal-group-member-before-entry", NULL);
 
 		/* publish our entry; the leader waits for it */
