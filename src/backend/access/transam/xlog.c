@@ -128,6 +128,7 @@ bool		EnableHotStandby = false;
 bool		fullPageWrites = true;
 bool		wal_log_hints = false;
 bool		wal_early_writeback = true;
+bool		wal_pipelined_flush = true;
 int			wal_compression = WAL_COMPRESSION_NONE;
 char	   *wal_consistency_checking_string = NULL;
 bool	   *wal_consistency_checking = NULL;
@@ -739,6 +740,26 @@ static void KeepLogSeg(XLogRecPtr recptr, XLogSegNo *logSegNo);
 static void AdvanceXLInsertBuffer(XLogRecPtr upto, TimeLineID tli,
 								  bool opportunistic);
 static void XLogWrite(XLogwrtRqst WriteRqst, TimeLineID tli, bool flexible);
+static void XLogSyncWritten(TimeLineID tli);
+static void XLogSyncFileClose(void);
+static void XLogFlushPipelined(XLogRecPtr record, TimeLineID insertTLI);
+
+/*
+ * With pipelined flushing, writing WAL to the kernel (under WALWriteLock) and
+ * making it durable (under WALFlushLock) are separate steps, so backends can
+ * keep writing while another backend waits in fdatasync.  It applies only to
+ * the sync methods that sync after writing; with open_sync and open_datasync
+ * every write is already durable when it returns.
+ */
+#define XLogPipelinedFlush() \
+	(wal_pipelined_flush && \
+	 wal_sync_method != WAL_SYNC_METHOD_OPEN && \
+	 wal_sync_method != WAL_SYNC_METHOD_OPEN_DSYNC)
+
+/* the flusher's own handle on the segment it last synced */
+static int	syncLogFile = -1;
+static XLogSegNo syncLogSegNo = 0;
+static TimeLineID syncLogTLI = 0;
 static bool InstallXLogFileSegment(XLogSegNo *segno, char *tmppath,
 								   bool find_free, XLogSegNo max_segno,
 								   TimeLineID tli);
@@ -2578,6 +2599,7 @@ XLogWrite(XLogwrtRqst WriteRqst, TimeLineID tli, bool flexible)
 	bool		ispartialpage;
 	bool		last_iteration;
 	bool		finishing_seg;
+	bool		pipelined;
 	XLogRecPtr	oldFlush;
 	int			curridx;
 	int			npages;
@@ -2587,6 +2609,10 @@ XLogWrite(XLogwrtRqst WriteRqst, TimeLineID tli, bool flexible)
 
 	/* We should always be inside a critical section here */
 	Assert(CritSectionCount > 0);
+
+	/* with pipelined flushing, XLogSyncWritten() does every sync */
+	pipelined = XLogPipelinedFlush();
+	Assert(!pipelined || WriteRqst.Flush == InvalidXLogRecPtr);
 
 	/*
 	 * Update local LogwrtResult (caller probably did this already, but...)
@@ -2765,18 +2791,26 @@ XLogWrite(XLogwrtRqst WriteRqst, TimeLineID tli, bool flexible)
 			 */
 			if (finishing_seg)
 			{
-				issue_xlog_fsync(openLogFile, openLogSegNo, tli);
+				/*
+				 * With pipelined flushing the segment is synced, and handed
+				 * to the archiver, by XLogSyncWritten() instead, possibly
+				 * after we have moved on to the next segment.
+				 */
+				if (!pipelined)
+				{
+					issue_xlog_fsync(openLogFile, openLogSegNo, tli);
 
-				/* signal that we need to wakeup walsenders later */
-				WalSndWakeupRequest();
+					/* signal that we need to wakeup walsenders later */
+					WalSndWakeupRequest();
 
-				LogwrtResult.Flush = LogwrtResult.Write;	/* end of page */
+					LogwrtResult.Flush = LogwrtResult.Write;	/* end of page */
 
-				if (XLogArchivingActive())
-					XLogArchiveNotifySeg(openLogSegNo, tli);
+					if (XLogArchivingActive())
+						XLogArchiveNotifySeg(openLogSegNo, tli);
+				}
 
 				XLogCtl->lastSegSwitchTime = (pg_time_t) time(NULL);
-				XLogCtl->lastSegSwitchLSN = LogwrtResult.Flush;
+				XLogCtl->lastSegSwitchLSN = LogwrtResult.Write;
 
 				/*
 				 * Request a checkpoint if we've consumed too much xlog since
@@ -2812,7 +2846,8 @@ XLogWrite(XLogwrtRqst WriteRqst, TimeLineID tli, bool flexible)
 	/*
 	 * If asked to flush, do so
 	 */
-	if (LogwrtResult.Flush < WriteRqst.Flush &&
+	if (!pipelined &&
+		LogwrtResult.Flush < WriteRqst.Flush &&
 		LogwrtResult.Flush < LogwrtResult.Write)
 	{
 		/*
@@ -2866,7 +2901,13 @@ XLogWrite(XLogwrtRqst WriteRqst, TimeLineID tli, bool flexible)
 	 */
 	pg_atomic_write_u64(&XLogCtl->logWriteResult, LogwrtResult.Write);
 	pg_write_barrier();
-	pg_atomic_write_u64(&XLogCtl->logFlushResult, LogwrtResult.Flush);
+
+	/*
+	 * With pipelined flushing only XLogSyncWritten() moves the flush
+	 * position; our copy of it may already be stale, so leave it alone.
+	 */
+	if (!pipelined)
+		pg_atomic_write_u64(&XLogCtl->logFlushResult, LogwrtResult.Flush);
 
 	/* Defer notification until the caller has released its WAL locks. */
 	if (LogwrtResult.Flush > oldFlush)
@@ -2891,6 +2932,177 @@ XLogWrite(XLogwrtRqst WriteRqst, TimeLineID tli, bool flexible)
 		Assert(Insert >= Write);
 	}
 #endif
+}
+
+/*
+ * Close the flusher's handle on a WAL segment.
+ */
+static void
+XLogSyncFileClose(void)
+{
+	Assert(syncLogFile >= 0);
+
+	if (close(syncLogFile) != 0)
+	{
+		char		xlogfname[MAXFNAMELEN];
+		int			save_errno = errno;
+
+		XLogFileName(xlogfname, syncLogTLI, syncLogSegNo, wal_segment_size);
+		errno = save_errno;
+		ereport(PANIC,
+				(errcode_for_file_access(),
+				 errmsg("could not close file \"%s\": %m", xlogfname)));
+	}
+	syncLogFile = -1;
+	ReleaseExternalFD();
+}
+
+/*
+ * Make durable all the WAL written to the kernel so far, for pipelined
+ * flushing.  The caller holds WALFlushLock and is in a critical section.
+ *
+ * We read the write position once, before the first sync starts.  XLogWrite
+ * publishes it only after every write() below it has returned, so once the
+ * syncs below return, all WAL before it is on disk, and that is as far as
+ * the flush position moves.  WAL written while we sync is left for the next
+ * flush.
+ *
+ * Unlike the non-pipelined path, the writer may have moved on past several
+ * segments since the last flush, so every segment holding WAL between the
+ * old flush position and the write position is synced, not just the one
+ * the writer has open.  fdatasync acts on the file, not on a descriptor, so
+ * syncing through our own descriptor covers what the writer wrote through
+ * its descriptor.
+ */
+static void
+XLogSyncWritten(TimeLineID tli)
+{
+	XLogRecPtr	oldFlush;
+	XLogRecPtr	target;
+	XLogSegNo	segno;
+	XLogSegNo	lastseg;
+
+	Assert(CritSectionCount > 0);
+	Assert(LWLockHeldByMeInMode(WALFlushLock, LW_EXCLUSIVE));
+
+	oldFlush = pg_atomic_read_u64(&XLogCtl->logFlushResult);
+	pg_read_barrier();
+	target = pg_atomic_read_u64(&XLogCtl->logWriteResult);
+	if (target <= oldFlush)
+		return;
+
+	XLByteToSeg(oldFlush, segno, wal_segment_size);
+	XLByteToPrevSeg(target, lastseg, wal_segment_size);
+
+	for (; segno <= lastseg; segno++)
+	{
+		int			fd;
+
+		if (openLogFile >= 0 && openLogSegNo == segno && openLogTLI == tli)
+			fd = openLogFile;
+		else
+		{
+			if (syncLogFile >= 0 &&
+				(syncLogSegNo != segno || syncLogTLI != tli))
+				XLogSyncFileClose();
+			if (syncLogFile < 0)
+			{
+				syncLogFile = XLogFileOpen(segno, tli);
+				ReserveExternalFD();
+				syncLogSegNo = segno;
+				syncLogTLI = tli;
+			}
+			fd = syncLogFile;
+		}
+
+		issue_xlog_fsync(fd, segno, tli);
+
+		/* a segment that is complete and now synced can be archived */
+		if (XLogArchivingActive() &&
+			(segno < lastseg ||
+			 XLogSegmentOffset(target, wal_segment_size) == 0))
+			XLogArchiveNotifySeg(segno, tli);
+	}
+
+	SpinLockAcquire(&XLogCtl->info_lck);
+	if (XLogCtl->LogwrtRqst.Flush < target)
+		XLogCtl->LogwrtRqst.Flush = target;
+	SpinLockRelease(&XLogCtl->info_lck);
+
+	pg_atomic_write_u64(&XLogCtl->logFlushResult, target);
+	RefreshXLogWriteResult(LogwrtResult);
+
+	/* signal that we need to wakeup walsenders later */
+	WalSndWakeupRequest();
+	primaryFlushWakeupPending = true;
+}
+
+/*
+ * XLogFlush() for pipelined flushing: first make sure the WAL up to 'record'
+ * has been written to the kernel, under WALWriteLock, then make it durable,
+ * under WALFlushLock.  The two locks are never held together, so backends
+ * keep writing while another backend waits in fdatasync, and the next
+ * flusher picks up everything they wrote in one sync.
+ */
+static void
+XLogFlushPipelined(XLogRecPtr record, TimeLineID insertTLI)
+{
+	XLogRecPtr	WriteRqstPtr = record;
+
+	for (;;)
+	{
+		RefreshXLogWriteResult(LogwrtResult);
+		if (record <= LogwrtResult.Flush)
+			break;
+
+		if (record > LogwrtResult.Write)
+		{
+			XLogRecPtr	insertpos;
+			XLogwrtRqst WriteRqst;
+
+			/* write as much as we can, as XLogFlush() always did */
+			SpinLockAcquire(&XLogCtl->info_lck);
+			if (WriteRqstPtr < XLogCtl->LogwrtRqst.Write)
+				WriteRqstPtr = XLogCtl->LogwrtRqst.Write;
+			SpinLockRelease(&XLogCtl->info_lck);
+			insertpos = WaitXLogInsertionsToFinish(WriteRqstPtr);
+
+			if (!LWLockAcquireOrWait(WALWriteLock, LW_EXCLUSIVE))
+				continue;		/* someone else wrote; look again */
+
+			RefreshXLogWriteResult(LogwrtResult);
+			if (LogwrtResult.Write < insertpos)
+			{
+				WriteRqst.Write = insertpos;
+				WriteRqst.Flush = InvalidXLogRecPtr;
+				XLogWrite(WriteRqst, insertTLI, false);
+			}
+			LWLockRelease(WALWriteLock);
+			continue;
+		}
+
+		/* written; now sync it, or wait for whoever is syncing */
+		if (!LWLockAcquireOrWait(WALFlushLock, LW_EXCLUSIVE))
+			continue;
+
+		RefreshXLogWriteResult(LogwrtResult);
+		if (record > LogwrtResult.Flush)
+		{
+			/*
+			 * commit_delay: give other backends a moment to write their
+			 * records too, so that this sync covers them.
+			 */
+			if (CommitDelay > 0 && enableFsync &&
+				MinimumActiveBackends(CommitSiblings))
+			{
+				pgstat_report_wait_start(WAIT_EVENT_COMMIT_DELAY);
+				pg_usleep(CommitDelay);
+				pgstat_report_wait_end();
+			}
+			XLogSyncWritten(insertTLI);
+		}
+		LWLockRelease(WALFlushLock);
+	}
 }
 
 /*
@@ -3132,6 +3344,9 @@ XLogFlush(XLogRecPtr record)
 	 * Now wait until we get the write lock, or someone else does the flush
 	 * for us.
 	 */
+	if (XLogPipelinedFlush())
+		XLogFlushPipelined(record, insertTLI);
+	else
 	for (;;)
 	{
 		XLogRecPtr	insertpos;
@@ -3340,6 +3555,10 @@ XLogBackgroundFlush(void)
 				XLogFileClose();
 			}
 		}
+		if (syncLogFile >= 0 &&
+			!XLByteInPrevSeg(LogwrtResult.Flush, syncLogSegNo,
+							 wal_segment_size))
+			XLogSyncFileClose();
 		return false;
 	}
 
@@ -3398,12 +3617,34 @@ XLogBackgroundFlush(void)
 	WaitXLogInsertionsToFinish(WriteRqst.Write);
 	LWLockAcquire(WALWriteLock, LW_EXCLUSIVE);
 	RefreshXLogWriteResult(LogwrtResult);
-	if (WriteRqst.Write > LogwrtResult.Write ||
-		WriteRqst.Flush > LogwrtResult.Flush)
+	if (XLogPipelinedFlush())
 	{
-		XLogWrite(WriteRqst, insertTLI, flexible);
+		XLogRecPtr	flushTo = WriteRqst.Flush;
+
+		if (WriteRqst.Write > LogwrtResult.Write)
+		{
+			WriteRqst.Flush = InvalidXLogRecPtr;
+			XLogWrite(WriteRqst, insertTLI, flexible);
+		}
+		LWLockRelease(WALWriteLock);
+
+		RefreshXLogWriteResult(LogwrtResult);
+		if (flushTo > LogwrtResult.Flush)
+		{
+			LWLockAcquire(WALFlushLock, LW_EXCLUSIVE);
+			XLogSyncWritten(insertTLI);
+			LWLockRelease(WALFlushLock);
+		}
 	}
-	LWLockRelease(WALWriteLock);
+	else
+	{
+		if (WriteRqst.Write > LogwrtResult.Write ||
+			WriteRqst.Flush > LogwrtResult.Flush)
+		{
+			XLogWrite(WriteRqst, insertTLI, flexible);
+		}
+		LWLockRelease(WALWriteLock);
+	}
 
 	END_CRIT_SECTION();
 

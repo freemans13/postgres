@@ -88,6 +88,7 @@ PG_LWLOCK(53, AioWorkerSubmissionQueue)
 PG_LWLOCK(54, WaitLSN)
 PG_LWLOCK(55, LogicalDecodingControl)
 PG_LWLOCK(57, AioWorkerControl)
+PG_LWLOCK(58, WALFlush)
 
 /*
  * There also exist several built-in LWLock tranches.  As with the predefined
